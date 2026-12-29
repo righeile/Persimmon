@@ -40,7 +40,6 @@ from core import curvi as CV
 # the one place the scaled mark accuracy lives needs a name of its own. A flat
 # 9 px under-flags every scan bigger than the one it was measured on.
 from core.consensus import _mark_px as _mark_accuracy
-from core import export as EX
 from core import pattern as PT
 from core import rectify as RC
 from core import rhythm as R
@@ -1766,6 +1765,7 @@ def export_pdf():
             im = cv2.cvtColor(im, cv2.COLOR_BGR2RGB)
         except (ValueError, json.JSONDecodeError) as exc:
             return _err(str(exc))
+    from core import export as EX      # matplotlib: 0.3 s off every start, paid at the first PDF
     out = EX.pdf(doc, im)
     name = Path(doc.get("path") or "marks").stem + ".lines.pdf"
     return send_file(io.BytesIO(out), mimetype="application/pdf",

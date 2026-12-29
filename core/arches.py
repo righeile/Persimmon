@@ -20,7 +20,7 @@ from scipy.spatial import cKDTree
 
 from .checks import TURN_MIN_DEG
 from .rhythm import conic, conic_dist, conic_resid
-from .vp import drawn, fit, resid_deg
+from .vp import _deg, _halves, _hits, _weighted, drawn, lsd, resid_deg
 
 GAP_PX = 5.0             # pieces further apart than this are not one curve
 TURN_MAX_DEG = 40.0      # one join turns less than this, or it is a corner
@@ -126,7 +126,7 @@ MOST_RUN = 1.2           # bays: one running further is no rib of the vault
 
 def _pieces(gray):
     """Each piece twice, once each way: i ^ 1 is i reversed."""
-    s = cv2.createLineSegmentDetector().detect(gray)[0]
+    s = lsd(gray)
     if s is None:
         return np.zeros((0, 4))
     s = s.reshape(-1, 4).astype(float)
@@ -147,24 +147,24 @@ def _traced(gray):
     g = cv2.GaussianBlur(gray, (0, 0), TRACE_BLUR)
     top = max(float(np.percentile(np.hypot(cv2.Sobel(g, cv2.CV_32F, 1, 0), cv2.Sobel(g, cv2.CV_32F, 0, 1)), TRACE_TOP)), TRACE_LEAST)
     e = cv2.Canny(g, top / 2, top, L2gradient=True)
-    seen, s = np.zeros(e.shape, bool), []
-
-    def cut(run):
-        if len(run) >= TRACE_FEWEST:
-            p = cv2.approxPolyDP(np.array(run, np.float32).reshape(-1, 1, 2), 1.0, False)[:, 0]
-            s.append(np.c_[p[:-1], p[1:]])
-
-    # a contour of a thin edge goes along it and back, so what has been walked is left out
-    for c in cv2.findContours(e, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)[0]:
-        run = []
-        for x, y in c[:, 0].tolist():
-            if seen[y, x]:
-                cut(run)
-                run = []
-            else:
-                seen[y, x] = True
-                run.append((x, y))
-        cut(run)
+    s = []
+    # a contour of a thin edge goes along it and back, so what has been walked is
+    # left out: a run is the pixels met for the first time, cut where one comes
+    # round again or a contour ends (a pixel at a time took Worcester 76 ms)
+    C = cv2.findContours(e, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)[0]
+    if C:
+        xy = np.concatenate([c[:, 0] for c in C])
+        new = np.zeros(len(xy), bool)
+        new[np.unique(xy[:, 1].astype(np.int64) * e.shape[1] + xy[:, 0], return_index=True)[1]] = True
+        ends = np.cumsum([len(c) for c in C])
+        cut = np.zeros(len(xy) + 1, bool)
+        cut[0] = cut[ends] = True
+        a = np.flatnonzero(new & (cut[:-1] | ~np.r_[True, new[:-1]]))
+        b = np.flatnonzero(new & (cut[1:] | ~np.r_[new[1:], True])) + 1
+        for i, j in zip(a, b):
+            if j - i >= TRACE_FEWEST:
+                p = cv2.approxPolyDP(xy[i:j].astype(np.float32).reshape(-1, 1, 2), 1.0, False)[:, 0]
+                s.append(np.c_[p[:-1], p[1:]])
     s = np.vstack(s).astype(float) if s else np.zeros((0, 4))
     s = s[np.hypot(s[:, 2] - s[:, 0], s[:, 3] - s[:, 1]) >= 3.0]
     o = np.empty((2 * len(s), 4))
@@ -174,20 +174,27 @@ def _traced(gray):
 
 
 def _links(o, gap=GAP_PX, corner=TURN_MAX_DEG):
-    """{piece: [(cost, next piece, turn in degrees)]} for pieces end to start."""
+    """{piece: [(cost, next piece, turn in degrees)]} for pieces end to start.
+
+    Pieces come in pairs, each the other reversed, so a piece's start is its
+    pair's end and one tree of ends serves both sides: the same pairs, the same
+    distances from the same numbers, half the tree building."""
     th = np.arctan2(o[:, 3] - o[:, 1], o[:, 2] - o[:, 0])
-    m = cKDTree(o[:, 2:]).sparse_distance_matrix(cKDTree(o[:, :2]), gap, output_type="coo_matrix")
-    t = np.degrees((th[m.col] - th[m.row] + np.pi) % (2 * np.pi) - np.pi)
+    T = cKDTree(o[:, 2:])
+    m = T.sparse_distance_matrix(T, gap, output_type="ndarray")
+    row, col = m["i"], m["j"] ^ 1
+    t = np.degrees((th[col] - th[row] + np.pi) % (2 * np.pi) - np.pi)
     # a piece touching its own reverse is no join, nor is a corner, and the
     # longer a straight piece the less a curve can turn at its end: a chord L
     # long bowing `b` lies on a radius of L^2/8b, and turns 8b/L in its length
     L = np.hypot(*(o[:, 2:] - o[:, :2]).T)
-    sharp = np.degrees(8 * BOW_PX / np.maximum(L[m.row], L[m.col]))
-    keep = (np.abs(t) <= np.minimum(corner, sharp)) & (m.row // 2 != m.col // 2)
-    links = {}
-    for i, j, d, a in zip(m.row[keep], m.col[keep], m.data[keep], t[keep]):
-        links.setdefault(int(i), []).append((float(d + 0.2 * abs(a)), int(j), float(a)))
-    return links
+    sharp = np.degrees(8 * BOW_PX / np.maximum(L[row], L[col]))
+    keep = (np.abs(t) <= np.minimum(corner, sharp)) & (row // 2 != col // 2)
+    row, col, d, t = row[keep], col[keep], m["v"][keep], t[keep]
+    s = np.argsort(row, kind="stable")       # a piece's links side by side, in the order met
+    row, go = row[s], list(zip((d[s] + 0.2 * np.abs(t[s])).tolist(), col[s].tolist(), t[s].tolist()))
+    at = np.flatnonzero(np.r_[True, row[1:] != row[:-1]]) if len(row) else []
+    return {int(row[a]): go[a:b] for a, b in zip(at, np.r_[at[1:], len(row)])}
 
 
 def _walk(i, sign, links, used):
@@ -207,18 +214,20 @@ def _walk(i, sign, links, used):
 def _runs(o, least=LEAST_TURN_DEG, gap=GAP_PX, corner=TURN_MAX_DEG, fewest=4):
     """Runs of pieces that keep turning one way, the most turned first."""
     links = _links(o, gap, corner)
-    used = np.zeros(len(o) // 2, bool)
-    long_first = np.argsort(-np.hypot(*(o[::2, 2:] - o[::2, :2]).T))
+    used = bytearray(len(o) // 2)
+    long_first = np.argsort(-np.hypot(*(o[::2, 2:] - o[::2, :2]).T)).tolist()
     out = []
     for sign in (1, -1):
         for k in long_first:
-            if used[k]:
+            # a piece joined at neither end is a run of one (a third of them)
+            if used[k] or (fewest > 1 and 2 * k not in links and 2 * k + 1 not in links):
                 continue
-            head, a = _walk(2 * int(k), sign, links, used)
-            tail, b = _walk(2 * int(k) + 1, -sign, links, used)
+            head, a = _walk(2 * k, sign, links, used)
+            tail, b = _walk(2 * k + 1, -sign, links, used)
             run = [i ^ 1 for i in tail[:0:-1]] + head
             if abs(a) + abs(b) >= least and len(run) >= fewest:
-                used[[i // 2 for i in run]] = True
+                for i in run:
+                    used[i // 2] = 1
                 out.append((abs(a) + abs(b), run))
     return sorted(out, key=lambda r: -r[0])
 
@@ -226,7 +235,15 @@ def _runs(o, least=LEAST_TURN_DEG, gap=GAP_PX, corner=TURN_MAX_DEG, fewest=4):
 def _along(q, step=6.0):
     """Points along pieces in order, every `step` pixels or so, and whose each is."""
     n = np.maximum((np.hypot(*(q[:, 2:] - q[:, :2]).T) / step).astype(int), 2)
-    return np.vstack([np.linspace(a[:2], a[2:], k) for a, k in zip(q, n)]), np.repeat(np.arange(len(q)), n)
+    # np.linspace for every piece at once, its sums as it does them: i * (d / div) + start,
+    # or (i / div) * d where a step is zero, and the last point the end itself
+    of, end = np.repeat(np.arange(len(q)), n), np.cumsum(n)
+    i = (np.arange(len(of)) - np.repeat(end - n, n)).astype(float)[:, None]
+    a, d, div = q[of, :2], q[of, 2:] - q[of, :2], (n - 1)[of][:, None]
+    s = d / div
+    y = np.where((s == 0).any(1)[:, None], i / div * d, i * s) + a
+    y[end - 1] = q[:, 2:]
+    return y, of
 
 
 def _curve(q, miss=1.5 * MOST_RMS_PX):
@@ -339,12 +356,24 @@ def _seeds(s, gray, least):
     return out
 
 
-def _grown(seed, pts, of, n, reach):
+def _within(tree, p, r):
+    """Which of the tree's points lie within r of any of `p`, in order.
+
+    One tree over every line's points, built once, asked about each curve:
+    a tree per curve asked about every point took Worcester 1.0 s of its 6,
+    and this takes 0.09 s, finding the same points. A mask, not np.unique: a
+    point near ten of the curve's comes back ten times."""
+    m = np.zeros(tree.n, bool)
+    m[cKDTree(p).sparse_distance_matrix(tree, r, output_type="ndarray")["j"]] = True
+    return np.flatnonzero(m)
+
+
+def _grown(seed, pts, of, n, reach, tree):
     """A curve with the lines that follow it: (points, which lines)."""
     p, on = seed, np.zeros(n, bool)
     count = np.bincount(of, minlength=n)
     for _ in range(6):
-        i = np.flatnonzero(cKDTree(p).query(pts, distance_upper_bound=reach)[0] <= reach)
+        i = _within(tree, p, reach)
         near = i[conic_dist(pts[i], conic(p)) <= ON_CURVE_PX]
         new = np.bincount(of[near], minlength=n) >= ON_CURVE_PART * count
         if (new == on).all():
@@ -354,9 +383,9 @@ def _grown(seed, pts, of, n, reach):
     return p, on
 
 
-def _chords(p, on, pts, of, n, wide):
+def _chords(p, on, pts, of, n, wide, tree):
     """Those lines, and the ones running beside them along the same molding."""
-    i = np.flatnonzero(cKDTree(p).query(pts, distance_upper_bound=wide + 6)[0] <= wide + 6)
+    i = _within(tree, p, wide + 6)
     near = i[conic_dist(pts[i], conic(p)) <= wide]
     return on | (np.bincount(of[near], minlength=n) >= ON_CURVE_PART * np.bincount(of, minlength=n))
 
@@ -383,17 +412,27 @@ def _rows(curves, N, V=None):
     up, inv = _about(N, V)
     right = np.array([-up[1], up[0]])
     rows = {1: [], -1: []}
-    for i, p in enumerate(curves):
-        d = p - N
-        h = d @ up
-        if (h <= 0).any():
-            continue
-        phi = np.degrees(np.arctan2(d @ right, h))
-        y = np.log(np.hypot(*d.T)) - np.log(np.maximum(1 - h * inv, 1e-6))
-        u, at = np.unique(np.round(phi * 2).astype(int), return_inverse=True)
-        c = np.bincount(at)
-        ph, lr = np.bincount(at, phi) / c, np.bincount(at, y) / c
-        xy = np.c_[np.bincount(at, p[:, 0]), np.bincount(at, p[:, 1])] / c[:, None]
+    if not len(curves):
+        return rows
+    # every curve's points in one pass, binned by (curve, half degree): bincount
+    # adds a bin's points in the order one curve alone did, so the sums are the
+    # same, and _misfit asks this 150 times on Worcester
+    p = np.concatenate(curves)
+    cid = np.repeat(np.arange(len(curves)), [len(q) for q in curves])
+    h = (p - N) @ up
+    keep = np.bincount(cid, h <= 0, len(curves)) == 0
+    on = keep[cid]
+    p, cid, h = p[on], cid[on], h[on]
+    d = p - N
+    phi = np.degrees(np.arctan2(d @ right, h))
+    y = np.log(np.hypot(*d.T)) - np.log(np.maximum(1 - h * inv, 1e-6))
+    u, at = np.unique(cid * 1024 + np.round(phi * 2).astype(int) + 512, return_inverse=True)
+    c = np.bincount(at)
+    PH, LR = np.bincount(at, phi) / c, np.bincount(at, y) / c
+    XY = np.c_[np.bincount(at, p[:, 0]), np.bincount(at, p[:, 1])] / c[:, None]
+    lo = np.searchsorted(u // 1024, np.arange(len(curves) + 1))
+    for i in np.flatnonzero(keep).tolist():
+        ph, lr, xy = PH[lo[i]:lo[i + 1]], LR[lo[i]:lo[i + 1]], XY[lo[i]:lo[i + 1]]
         k = int(np.argmax(lr))
         if ph[-1] - ph[k] >= LEAST_SWEEP_DEG:
             rows[1].append((i, ph[k:], lr[k:], xy[k:]))
@@ -440,7 +479,24 @@ def _at(f, angle):
     return x[0:2 * n:2] + x[1:2 * n:2] * t + sum(g * t ** m for g, m in zip(x[2 * n:], SHAPE_POWERS))
 
 
-def _misfit(N, curves):
+def _shape_res(q):
+    """_joint's residuals and y, each rib's offset and slope taken out first and
+    only the shared shape left to solve: the same least squares, 3 columns
+    instead of 2n + 3. Worcester's 80 ribs took lstsq 0.4 s over 150 points;
+    this agrees with it to the last few digits, not to the bit."""
+    a, y = np.concatenate([z[1] for z in q]), np.concatenate([z[2] for z in q])
+    c, w = float(a.mean()), max(float(np.ptp(a)), 1.0) / 2
+    t = (a - c) / w
+    r = np.repeat(np.arange(len(q)), [len(z[1]) for z in q])
+    k = np.bincount(r)
+    M = np.c_[y, t[:, None] ** np.array(SHAPE_POWERS)]
+    M -= np.stack([np.bincount(r, m) for m in M.T], 1)[r] / k[r, None]
+    t = t - (np.bincount(r, t) / k)[r]
+    M -= (np.stack([np.bincount(r, t * m) for m in M.T], 1) / np.bincount(r, t * t)[:, None])[r] * t[:, None]
+    return M[:, 0] - M[:, 1:] @ np.linalg.lstsq(M[:, 1:], M[:, 0], rcond=None)[0], y
+
+
+def _misfit(N, curves, res_of=lambda q: _joint(q)[1:]):
     """RMS pixels of the ribs off one shape a side, about N.
 
     A point seating fewer of the curves pays for it: 20 of Worcester's 120 fit
@@ -451,7 +507,7 @@ def _misfit(N, curves):
         return np.inf
     t = c = 0.0
     for q in rows.values():
-        res, y = _joint(q)[1:]
+        res, y = res_of(q)
         t += float(((res * np.exp(y)) ** 2).sum())
         c += len(res)
     return np.sqrt(t / c) * len(curves) / len({z[0] for q in rows.values() for z in q})
@@ -466,17 +522,24 @@ def _meets(s, size):
     h, w = size
     L = np.hypot(*(s[:, 2:] - s[:, :2]).T)
     xs, ys = np.arange(-.6, 1.6, MEET_STEP) * w, np.arange(.2, 3, MEET_STEP) * h
-    S = np.array([[L[resid_deg(s, np.array([x, y, 1.0])) < MEET_WIDE_DEG].sum() for x in xs] for y in ys])
+    # a row of cells (x, y, 1) at once, the same masks, each cell its own sum
+    g = _halves(s)
+    S = np.empty((len(ys), len(xs)))
+    for r, y in enumerate(ys):
+        on = _hits(*g, np.c_[xs, np.full(len(xs), y), np.ones(len(xs))], MEET_WIDE_DEG)
+        S[r] = [L[m].sum() for m in on]
     i, j = np.nonzero((S == cv2.dilate(S, np.ones((3, 3)))) & (S > 0))
-    out = []
+    out, Q, apart = [], np.empty((0, 2)), SAME_POINT * np.hypot(h, w)
+    H = _weighted(s)                    # vp.fit's lines, weighted once, not 1500 times
     for k in np.argsort(-S[i, j]):
         v = np.array([xs[j[k]], ys[i[k]], 1.0])
         for tol in (2.0, 1.0, 1.0):
-            on = np.flatnonzero(resid_deg(s, v) < tol)
+            on = np.flatnonzero(_deg(*g, v) < tol)
             if len(on) >= 2:
-                v = fit(s, on)
-        if abs(v[2]) > 1e-12 and all(np.hypot(*(v[:2] / v[2] - q)) > SAME_POINT * np.hypot(h, w) for q in out):
+                v = np.linalg.svd(H[on])[2][-1]
+        if abs(v[2]) > 1e-12 and (np.hypot(*(v[:2] / v[2] - Q).T) > apart).all():
             out.append(v[:2] / v[2])
+            Q = np.vstack((Q, out[-1]))
             if len(out) == MEET_TRIES:
                 break
     return out
@@ -505,11 +568,16 @@ def _point(curves, s, size):
     at x.75 and on its side.
     """
     near = _meets(s, size)
-    cost = np.array([_misfit(N, curves) for N in near])
+    cost = np.array([_misfit(N, curves, _shape_res) for N in near])
     if not np.isfinite(cost).any():
         return None
+    # the costs only meet this line and a rounding: lstsq's own where one is
+    # too near the line for the last digits to say, and for the point taken
+    if (np.abs(cost - CLOSE_FIT * cost.min()) <= 1e-9 * cost.min()).any():
+        cost = np.array([_misfit(N, curves) for N in near])
     each = [_across(N, s) if c <= CLOSE_FIT * cost.min() else (0, 0) for N, c in zip(near, cost)]
     i = int(np.argmax([e[0] for e in each]))
+    cost[i] = _misfit(near[i], curves)
     if each[i][0] < FEWEST_ACROSS or cost[i] > RIB_MISS * np.hypot(*size):
         return None
     return near[i], float(cost[i]), each[i][1]
@@ -529,10 +597,11 @@ def vault(s, gray):
     diag = float(np.hypot(*size))
     reach, wide = NEXT_LINE * diag, MOLDING * diag
     drop, curves, each = np.zeros(n, bool), [], []
+    tree = cKDTree(pts) if n else None
     for p, turn in _seeds(s, gray, RIB_TURN_DEG):
-        got, on = _grown(p, pts, of, n, reach) if n else (p, np.zeros(0, bool))
+        got, on = _grown(p, pts, of, n, reach, tree) if n else (p, np.zeros(0, bool))
         curves.append(got)
-        each.append(_chords(got, on, pts, of, n, wide) if n else drop)
+        each.append(_chords(got, on, pts, of, n, wide, tree) if n else drop)
         if turn >= CHORD_TURN_DEG:
             drop |= each[-1]
     out = {"chords": drop, "curves": curves, "point": None, "rms_px": None, "lines": 0, "diag": diag}
@@ -601,17 +670,19 @@ def _bands(sides):
     1: three lines closing on `a`, and `c` common to both sides of one vault.
     Near ribs count for more, for only they stand clear of the other lines.
     """
+    # every half bay at once, a plane of the stack each: the same sums, a
+    # quarter of the time, for sort asks this 401 times
+    score, flat = np.zeros(len(HALF_BAYS)), {}
+    for sd, (x, y) in sides.items():
+        at = np.arange(y.min(), y.max() + BAND_STEP, BAND_STEP)
+        d = np.abs(y - at[:, None])
+        s = (np.exp(-.5 * (np.minimum(d, np.abs(d - HALF_BAYS[:, None, None] * x)) / BAND_WIDTH) ** 2) * x).sum(2)
+        k = s.argmax(1)
+        score, flat[sd] = score + s[np.arange(len(k)), k], at[k]
     best = 0.0, None, None
-    for c in HALF_BAYS:
-        score, flat = 0.0, {}
-        for sd, (x, y) in sides.items():
-            at = np.arange(y.min(), y.max() + BAND_STEP, BAND_STEP)
-            d = np.abs(y - at[:, None])
-            s = (np.exp(-.5 * (np.minimum(d, np.abs(d - c * x)) / BAND_WIDTH) ** 2) * x).sum(1)
-            k = int(np.argmax(s))
-            score, flat[sd] = score + float(s[k]), float(at[k])
-        if score > best[0]:
-            best = score, flat, float(c)
+    for i, c in enumerate(HALF_BAYS):
+        if score[i] > best[0]:
+            best = float(score[i]), {sd: float(a[i]) for sd, a in flat.items()}, float(c)
     return best[1], best[2], best[0]
 
 
@@ -708,15 +779,18 @@ def _section(L, h, Xc, Cy, foot):
     return S
 
 
-def _miss(d, k, s, S, cap):
-    """Rms px from rib d to rib (k, s) of the rule, inf if most of it lies beyond that rib."""
+def _miss(d, each, S, cap):
+    """Rms px from rib d to each rib (k, s) of the rule, inf where most of it lies
+    beyond that rib: all of them in one pass, each mean over its own points."""
     sd, q = d["sd"], d["q"]
+    k, s = (np.array(z, float)[:, None] for z in zip(*each))
     Z = _depth(q[:, 0], k, s, S, sd)
-    p = q * Z[:, None] - S["C"]
-    t = np.arctan2(p[:, 0], p[:, 1])
-    e = (np.hypot(*p.T) - _radius(S, sd, s, t)) / Z
-    e = e[(sd * t >= -.05) & (sd * t <= sd * S["th"][sd] + .05) & np.isfinite(e)]
-    return float(np.sqrt(np.mean(np.minimum(np.abs(e), cap) ** 2))) if 2 * len(e) >= len(q) and len(e) else np.inf
+    p = q * Z[..., None] - S["C"]
+    t = np.arctan2(p[..., 0], p[..., 1])
+    e = (np.hypot(p[..., 0], p[..., 1]) - np.where(s != 0, _radius(S, sd, 1, t), _radius(S, sd, 0, t))) / Z
+    on = (sd * t >= -.05) & (sd * t <= sd * S["th"][sd] + .05) & np.isfinite(e)
+    e = np.minimum(np.abs(e), cap) ** 2
+    return [float(np.sqrt(np.mean(x[m]))) if 2 * m.sum() >= len(q) and m.any() else np.inf for x, m in zip(e, on)]
 
 
 def _on(ribs, S, ks, limit):
@@ -725,7 +799,7 @@ def _on(ribs, S, ks, limit):
     L = []
     with np.errstate(divide="ignore", invalid="ignore"):
         for d in ribs:
-            d["near"] = sorted((_miss(d, k, s, S, 2 * limit), k, s) for k, s in each)[:2]
+            d["near"] = sorted((m, k, s) for m, (k, s) in zip(_miss(d, each, S, 2 * limit), each))[:2]
             if d["near"][0][0] <= limit:
                 L.append((d, d["near"][0][1], d["near"][0][2]))
     return L
@@ -738,7 +812,7 @@ def _by_chance(ribs, S, limit):
     says only as much as the runs that would miss it. An odd boss allows two runs.
     """
     with np.errstate(divide="ignore", invalid="ignore"):
-        p = [(1 + d["near"][0][1] % 2) * np.mean([_miss(d, d["near"][0][1], s, S, 2 * limit) <= limit for s in RULE_RUNS])
+        p = [(1 + d["near"][0][1] % 2) * np.mean([m <= limit for m in _miss(d, [(d["near"][0][1], s) for s in RULE_RUNS], S, 2 * limit)])
              for d in ribs]
     p = np.minimum(p, 1)
     return float(p.sum()), float(np.sqrt((p * (1 - p)).sum()))
@@ -838,7 +912,7 @@ def _rule(ribs, N, V, half, crown, far, diag):
         T = _section([z for z in L if z[1] != b], h, Xc, Cy, foot)
         if T is not None:
             with np.errstate(divide="ignore", invalid="ignore"):
-                held += [_miss(d, k, s, T, 2 * limit) for d, k, s in L if k == b]
+                held += [_miss(d, [(k, s)], T, 2 * limit)[0] for d, k, s in L if k == b]
     held = [e for e in held if np.isfinite(e)]
     if not held:
         return refused("too few bosses to test a rule on")
@@ -1001,11 +1075,24 @@ def _on_rays(U, pos):
     return smooth(a), smooth(b)
 
 
+def _row_medians(X):
+    """np.nanmedian(X, axis=1) to the bit, without its masked arrays or its warning a row:
+    nan sorted last as inf, the middle pair summed as ma.median sums it (that makes -0 +0,
+    so a zero's sign is all one to the sort). It was half of finding copies, 54 s of the
+    self-check's 68."""
+    f = np.isnan(X)
+    Y = np.sort(np.where(f, np.inf, X), axis=1)
+    n, r = X.shape[1] - f.sum(1), np.arange(len(X))
+    m = np.stack([Y[r, np.where(n % 2, n // 2, n // 2 - 1)], Y[r, n // 2]], 1).sum(1) / 2
+    m[n == 0] = np.nan
+    return m
+
+
 def _members(U, a, b, span, tol):
     """Which rows follow u = a + pos b, and at what pos: (mask, pos, misses in px). A row whose
     miss lies in a tilt across its rays has another run, however short it is and near it stays."""
     with np.errstate(all="ignore"):
-        pos = np.nanmedian((U - a) / b, axis=1)
+        pos = _row_medians((U - a) / b)
         bad = ~np.isfinite(pos)
         pos = np.where(bad, 0, pos)
         p = a + pos[:, None] * b
@@ -1046,18 +1133,20 @@ def _grow(U, i, j, tol, span):
 
 
 def _apart(P, U, tol):
-    """The rays each separate curve of a set covers: rows this near each other are one curve."""
+    """The rays each separate curve of a set covers: rows this near each other are one curve,
+    its first row held against all the rows after it in one median (one a row took 4 s of
+    the self-check's copies; the same to the bit on 18000 sets)."""
     ok = np.isfinite(P["a"]) & np.isfinite(P["b"])
-    r = lambda x: 1 / (P["a"][ok] + x * P["b"][ok])
     o = np.argsort(P["pos"])
-    pos, rows = P["pos"][o], P["on"][o]
-    T = [[0]]
-    for i in range(1, len(pos)):
-        if np.median(np.abs(r(pos[i]) - r(pos[T[-1][0]]))) >= 1.5 * tol:
-            T.append([i])
-        else:
-            T[-1].append(i)
-    return [int(np.isfinite(U[rows[t]]).any(0).sum()) for t in T]
+    with np.errstate(all="ignore"):
+        R = 1 / (P["a"][ok] + P["pos"][o][:, None] * P["b"][ok])
+    T, g = [], 0
+    while g < len(o):
+        far = np.median(np.abs(R[g + 1:] - R[g]), axis=1) >= 1.5 * tol
+        j = g + 1 + (int(np.argmax(far)) if far.any() else len(far))
+        T.append(o[g:j])
+        g = j
+    return [int(np.isfinite(U[P["on"][t]]).any(0).sum()) for t in T]
 
 
 def _copies(U, tol):
@@ -1236,7 +1325,7 @@ def _run(P, U, of, ray, curves, N, V, moved):
             if np.isfinite(b).sum() < LEAST_RAYS:
                 return unknown
             with np.errstate(all="ignore"):
-                pos = np.nan_to_num(np.nanmedian((W - a) / b, axis=1))
+                pos = np.nan_to_num(_row_medians((W - a) / b))
             a, b = _on_rays(W, pos)
         there = _sloped(a, b, np.isfinite(W).sum(0), rr)
         if there is None:

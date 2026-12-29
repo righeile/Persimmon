@@ -89,11 +89,18 @@ def _directions(fams, c, f):
     return A
 
 
+def _x(a, b):
+    """np.cross of rows of 3-vectors, its own products and differences without its
+    axis shuffling: the same bits at a third of the cost, and the fit asks twice a step."""
+    return np.stack([a[:, 1] * b[:, 2] - a[:, 2] * b[:, 1], a[:, 2] * b[:, 0] - a[:, 0] * b[:, 2],
+                     a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0]], 1)
+
+
 def _frames(A, refs):
     """Two unit vectors square to each direction, moving with it."""
-    E1 = np.cross(A, refs)
+    E1 = _x(A, refs)
     E1 /= np.linalg.norm(E1, axis=1, keepdims=True)
-    return E1, np.cross(A, E1)
+    return E1, _x(A, E1)
 
 
 def _unpack(x, pin, A0):

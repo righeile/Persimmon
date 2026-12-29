@@ -27,22 +27,27 @@ MAX_ART = 20000          # points in one drawn repeat, its curves cut
 MAX_POINTS = 100000      # points of a drawn repeat over its whole surface
 
 
+def _x(a, b):
+    """np.cross of two 3-vectors term for term, in floats: the same bits at a tenth of its cost."""
+    return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+
+
 def lattice(l, o, p, q):
     """H taking the plane's unit square to the picture, with corners o, p, q.
 
     (0, 0) goes to o, (1, 0) to p, (0, 1) to q, and the plane's horizon to `l`.
-    None when a side lies along that line.
+    None when a side lies along that line. A check calls it hundreds of times.
     """
-    l = np.asarray(l, float)
-    o, p, q = (np.append(np.asarray(x, float), 1.0) for x in (o, p, q))
+    l = np.asarray(l, float).tolist()
+    o, p, q = ([*np.asarray(x, float).ravel().tolist(), 1.0] for x in (o, p, q))
     cols = []
     for x in (p, q):
-        v = np.cross(np.cross(o, x), l)
-        a, b = np.cross(x, v), np.cross(x, o)       # x cross (t v + o) = 0
+        v = _x(_x(o, x), l)
+        a, b = _x(x, v), _x(x, o)                   # x cross (t v + o) = 0
         i = int(np.argmax(np.abs(a)))
         if abs(a[i]) < 1e-9:
             return None
-        cols.append(-b[i] / a[i] * v)
+        cols.append(-b[i] / a[i] * np.array(v))
     H = np.c_[cols[0], cols[1], o]
     return H if abs(np.linalg.det(H)) > 1e-9 else None
 

@@ -488,7 +488,8 @@ def conic(pts):
     T = np.array([[s, 0, -s * c0[0]], [0, s, -s * c0[1]], [0, 0, 1.0]])
     x, y = ((p - c0) * s).T
     A = np.column_stack([x * x, x * y, y * y, x, y, np.ones_like(x)])
-    a, b, c, d, e, f = np.linalg.svd(A)[2][-1]
+    # the same V without an m x m U; under 6 points only the full one has the null row
+    a, b, c, d, e, f = np.linalg.svd(A, full_matrices=len(A) < 6)[2][-1]
     Cn = np.array([[a, b / 2, d / 2], [b / 2, c, e / 2], [d / 2, e / 2, f]])
     C = T.T @ Cn @ T
     return C / np.abs(C).max()
@@ -863,7 +864,9 @@ def curve_off(bez, arc, n=601):
     """
     arc = np.asarray(arc, float)
     q = np.vstack([bez_at(P, np.linspace(0.0, 1.0, n)) for P in bez])
-    return float(np.linalg.norm(q[:, None] - arc[None], axis=2).min(1).max())
+    # norm's own dx*dx + dy*dy, and the root of the nearest is the nearest root
+    d = (q[:, None, 0] - arc[None, :, 0]) ** 2 + (q[:, None, 1] - arc[None, :, 1]) ** 2
+    return float(np.sqrt(d.min(1).max()))
 
 
 def _h(p):

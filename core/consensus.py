@@ -31,8 +31,10 @@ from __future__ import annotations
 from itertools import combinations, permutations
 
 import numpy as np
-from scipy.optimize import least_squares
+from scipy.optimize import OptimizeResult, least_squares, leastsq
 from scipy.spatial.transform import Rotation
+
+from .vp import _halves
 
 # Measured median accuracy of hand marking against the paint -- but measured on
 # ONE scan, so it is a fraction of the picture, not a count of pixels. All five
@@ -197,6 +199,40 @@ def _vps_from(params, pp_fixed=None, mode="three"):
     return (K @ _rodrigues(np.array([r0, r1, r2]))).T, f, pp
 
 
+def _vps_rows(X, pp_fixed=None, mode="three"):
+    """_vps_from's vanishing points for every row of X, number for number, as
+    an (n, 3, 3) stack: a Jacobian's steps in one pass, not one a step. The
+    same operations elementwise, and stacked matmul is matmul slice by slice."""
+    n, has_f = len(X), mode != "one"
+    i0 = 1 if has_f else 0
+    pp = np.array([_take_pp(x, i0, pp_fixed)[0] for x in X])
+    i = _take_pp(X[0], i0, pp_fixed)[1]
+    K = np.zeros((n, 3, 3))
+    K[:, 0, 0] = K[:, 1, 1] = np.exp(np.clip(X[:, 0], -2.0, 14.0)) if has_f else 1.0
+    K[:, :2, 2], K[:, 2, 2] = pp, 1.0
+    if mode == "three":
+        r = X[:, i:i + 3]
+        t = np.sqrt(r[:, 0] * r[:, 0] + r[:, 1] * r[:, 1] + r[:, 2] * r[:, 2])   # = r.dot(r)
+        if (t < 1e-12).any():
+            return np.array([_vps_from(x, pp_fixed, mode)[0] for x in X])
+        k = r / t[:, None]
+        Kx = np.zeros((n, 3, 3))
+        Kx[:, 0, 1], Kx[:, 0, 2], Kx[:, 1, 2] = -k[:, 2], k[:, 1], -k[:, 0]
+        Kx[:, 1, 0], Kx[:, 2, 0], Kx[:, 2, 1] = k[:, 2], -k[:, 1], k[:, 0]
+        R = np.eye(3) + np.sin(t)[:, None, None] * Kx + (1 - np.cos(t))[:, None, None] * (Kx @ Kx)
+    else:
+        ang = X[:, i:i + _FREE_ANGLES[mode]]      # pitch is never free here
+        yaw = ang[:, 0] if ang.shape[1] >= 2 else np.zeros(n)
+        cy, sy, cr, sr = np.cos(yaw), np.sin(yaw), np.cos(ang[:, -1]), np.sin(ang[:, -1])
+        Ry, Rz = np.zeros((n, 3, 3)), np.zeros((n, 3, 3))
+        Ry[:, 0, 0], Ry[:, 0, 2], Ry[:, 1, 1], Ry[:, 2, 0], Ry[:, 2, 2] = cy, sy, 1.0, -sy, cy
+        Rz[:, 0, 0], Rz[:, 0, 1], Rz[:, 1, 0], Rz[:, 1, 1], Rz[:, 2, 2] = cr, -sr, sr, cr, 1.0
+        c, s = np.cos(0.0), np.sin(0.0)
+        Rx = np.array([[1.0, 0, 0], [0, c, -s], [0, s, c]])
+        R = Rz @ Rx @ Ry
+    return np.swapaxes(K @ R, 1, 2)
+
+
 def _clip(segs, w, h):
     """Each drawn line cut down to the part that is inside the picture.
 
@@ -291,19 +327,24 @@ def _move_px(seg, v):
     whole point of this number is that it is the distance the artist's pencil
     moves, so it should be that distance and not an approximation to it.
     """
-    seg = np.asarray(seg, float).reshape(-1, 4)
-    mx = (seg[:, 0] + seg[:, 2]) / 2
-    my = (seg[:, 1] + seg[:, 3]) / 2
-    d = np.stack([seg[:, 2] - seg[:, 0], seg[:, 3] - seg[:, 1]], 1)
-    L = np.hypot(d[:, 0], d[:, 1])
+    mx, my, dx, dy, L = seg if isinstance(seg, tuple) else _taken(seg)
     if abs(v[2]) < 1e-12:
-        r = np.broadcast_to(v[:2], d.shape).astype(float)
+        rx, ry = float(v[0]), float(v[1])
     else:
-        r = np.stack([v[0] / v[2] - mx, v[1] / v[2] - my], 1)
-    cross = np.abs(d[:, 0] * r[:, 1] - d[:, 1] * r[:, 0])
-    dot = np.abs(d[:, 0] * r[:, 0] + d[:, 1] * r[:, 1])
+        rx, ry = v[0] / v[2] - mx, v[1] / v[2] - my
+    cross = np.abs(dx * ry - dy * rx)
+    dot = np.abs(dx * rx + dy * ry)
     th = np.arctan2(cross, dot)              # undirected: a line has no arrow
     return L * np.sin(th / 2), np.degrees(th)
+
+
+def _taken(seg):
+    """What _move_px needs of the segments: midpoints, runs and lengths.
+
+    A solver asks _move_px thousands of times about the same lines, so it takes
+    them apart once and passes this tuple in their place."""
+    h = _halves(np.asarray(seg, float).reshape(-1, 4))
+    return (*h, np.hypot(h[2], h[3]))
 
 
 def drawn_spread(families):
@@ -378,9 +419,11 @@ def fit_level(families, *, image_size=None):
         ua, ub, ppy = params
         return np.array([ua, ppy, 1.0]), np.array([ub, ppy, 1.0])
 
+    ga, gb = _taken(segs[0]), _taken(segs[1])
+
     def resid(params):
         va, vb = vps_of(params)
-        return np.concatenate([_move_px(segs[0], va)[0], _move_px(segs[1], vb)[0]])
+        return np.concatenate([_move_px(ga, va)[0], _move_px(gb, vb)[0]])
 
     # start each VP where its own family already puts it
     p0 = []
@@ -619,6 +662,59 @@ def _pp_implausible(pp, f, w, h, diag):
     return None
 
 
+def _jac(resid, rows):
+    """scipy's own two-point Jacobian of `resid`, number for number, worked in
+    one pass for every step instead of one a step: `rows(X)` is resid for each
+    row of X. The steps and the differences are _numdiff's, so least_squares
+    walks the same path; it was 70% of the camera fit's time."""
+    seen = {}
+
+    def f(x):
+        k = x.tobytes()
+        if k not in seen:
+            seen.clear()
+            seen[k] = resid(x)
+        return seen[k].copy()
+
+    def jac(x):
+        n, f0 = len(x), f(x)
+        h = np.finfo(float).eps ** 0.5 * ((x >= 0).astype(float) * 2 - 1) * np.maximum(1.0, np.abs(x))
+        X = np.repeat(x[None], n, 0)
+        X[range(n), range(n)] = x + h
+        return ((rows(X) - f0) / ((x + h) - x)[:, None]).T
+
+    return f, jac
+
+
+def _lm(resid, x0, jac, max_nfev):
+    """least_squares(resid, x0, jac=jac, method="lm", max_nfev=max_nfev), its x and its
+    residuals to the bit: the same MINPACK call, through leastsq, without the wrapper that
+    copies and compares x at every step (a sixth of the camera fit). Its refusals are kept:
+    residuals not finite at the start raise here, fewer residuals than unknowns in leastsq."""
+    x0 = np.atleast_1d(x0).astype(float)
+    if not np.all(np.isfinite(resid(x0))):
+        raise ValueError("Residuals are not finite in the initial point.")
+    x, _, info, _, _ = leastsq(resid, x0, Dfun=jac, full_output=True,
+                               ftol=1e-8, xtol=1e-8, gtol=1e-8, maxfev=max_nfev)
+    return OptimizeResult(x=x, fun=info["fvec"])
+
+
+def _moves(g, V):
+    """_move_px's moves for a stack of vanishing points, V (n, lines, 3): each
+    line's own, so every family goes in one pass, element for element the same."""
+    mx, my, dx, dy, L = g
+    w = V[..., 2]
+    far = np.abs(w) < 1e-12
+    if far.any():
+        with np.errstate(divide="ignore", invalid="ignore"):
+            rx = np.where(far, V[..., 0], V[..., 0] / w - mx)
+            ry = np.where(far, V[..., 1], V[..., 1] / w - my)
+    else:
+        rx, ry = V[..., 0] / w - mx, V[..., 1] / w - my
+    th = np.arctan2(np.abs(dx * ry - dy * rx), np.abs(dx * rx + dy * ry))
+    return L * np.sin(th / 2)
+
+
 def fit(families, *, image_size=None, pp_fixed=None, free_pp=True,
         mode="three", roles=None):
     """One camera and one orthogonal triple, as close to the drawing as possible.
@@ -723,11 +819,12 @@ def fit(families, *, image_size=None, pp_fixed=None, free_pp=True,
         lateral_pin = True
 
     best = None
+    G = tuple(np.concatenate(z) for z in zip(*[_taken(s) for s in segs]))
+    of = np.repeat(np.arange(len(segs)), [len(s) for s in segs])
     for axes in _assignments(mode, names, roles):
-        def resid(params, _ax=axes):
-            V, _f, _pp = _vps_from(params, pin, mode)
-            return np.concatenate([_move_px(s, V[a])[0] for s, a in zip(segs, _ax)])
-
+        ax = np.array(axes)[of]                 # each line's world axis
+        resid, jac = _jac(lambda p, ax=ax: _moves(G, _vps_from(p, pin, mode)[0][None, ax])[0],
+                          lambda X, ax=ax: _moves(G, _vps_rows(X, pin, mode)[:, ax]))
         for p0 in _starts(mode, segs, axes, w, h,
                           pin is None or pin[1] is None, pin):
             try:
@@ -736,8 +833,7 @@ def fit(families, *, image_size=None, pp_fixed=None, free_pp=True,
                 # drawing, so the big budget only buys LM a long grind on the
                 # axis assignments that are wrong anyway -- 5.6 s for one of
                 # them, against 1 ms for the answer.
-                sol = least_squares(resid, p0, method="lm",
-                                    max_nfev=4000 if mode == "three" else 300)
+                sol = _lm(resid, p0, jac, 4000 if mode == "three" else 300)
             except Exception:
                 continue
             c = float(np.sqrt(np.mean(sol.fun ** 2)))

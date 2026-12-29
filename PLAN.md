@@ -5105,3 +5105,522 @@ Not built: faces of other shapes, or of more than two families; a face's surface
 its four corners exactly rather than its families' vanishing points.
 
 **977 passed, 0 failed.**
+
+## 58. "optimize for speed and performance" — the same answers, sooner — 2026-11-11
+
+*The request:*
+
+> optimize for speed and performance
+
+### 58.1 Where the time went
+
+Measured before anything changed: on the page through `run_mac.command`, then on the server
+with the requests the page itself sent for five test pictures. Redrawing costs 0.24 ms of
+script a frame, 5 ms with the canvas flushed, and every answer but two comes back in under
+0.3 s. The two are Detect edges, 0.6 to 1.8 s on the test pictures and 6.2 s on Worcester,
+and Consensus, up to 1.0 s (fspy_untitled). Inside Detect edges the time went to the
+vanishing-point search (0.65 to 0.85 s on every picture), the camera guess (0.25 to 1.3 s,
+the fit Consensus runs), and on a vault the curve finder (2.8 s on Worcester).
+
+### 58.2 What changed
+
+Nothing that decides anything. Each change does the same arithmetic in the same order, only
+less often:
+
+- The vanishing-point search takes the free lines' midpoints and runs once a family, not
+  once for each of its 3000 draws, and crosses each draw's two lines in plain floats, term
+  for term as `np.cross` does. The draws themselves are untouched, so the same lines are
+  drawn. Worcester's search: 0.82 s to 0.47.
+- The camera fit takes each family's midpoints, runs and lengths once a fit, not in every
+  one of the solver's thousands of calls.
+- The curve finder builds one tree over every line's points and asks it about each curve.
+  Before, it built a tree per curve and asked it about all 18,179 points, up to six times a
+  curve: 1.0 s on Worcester, now 0.14 s, finding the same points.
+- LSD ran three times on one picture in each Detect edges: for its lines, its arches and a
+  vault's ribs. The last answer is kept, keyed by the picture's contents, which saves
+  0.17 s a time on Worcester.
+- The PDF exporter, and matplotlib with it, is imported at the first PDF, not at the start.
+  That takes 0.3 s off every start (importing the server: 0.82 s to 0.54; the launcher to a
+  ready page: 1.43 s to 1.27), and the first PDF takes 0.38 s instead of 0.26.
+
+### 58.3 The same answers, and the times
+
+Every answer of the bench was saved before and compared after, field by field: Check,
+Consensus and Plan for five pictures' marks, and Detect edges on eight pictures. All 24 are
+identical to the last bit.
+
+| ms | before | after |
+|---|---|---|
+| Detect edges, 4.jpg | 1792 | 988 |
+| 1.jpg | 1513 | 676 |
+| 2.jpg | 1621 | 823 |
+| 3.jpg | 1093 | 534 |
+| 5.jpg | 1552 | 968 |
+| Worcester | 6236 | 3915 |
+| shadowtest.png | 601 | 296 |
+| fspy_untitled.jpg | 1341 | 707 |
+| Consensus, fspy_untitled | 1015 | 607 |
+| Consensus, shadowtest | 194 | 113 |
+| Consensus, 4.jpg | 124 | 86 |
+
+On the page, launched by `run_mac.command` on a spare port:
+
+- Detect edges takes 1.03 s on 4.jpg (was 1.75).
+- On Worcester it takes 4.2 s (was 6.3) and still reads "Flat ribs: 11".
+- Consensus, Check and both PDFs answer.
+- A fresh page logs nothing.
+
+selfcheck itself runs in 1:52, where the committed code takes 2:18.
+
+### 58.4 Not done
+
+- The rest of the camera fit is the solver's own steps, each a few 3×3 products. Working
+  them by hand would change the last bits, and with them the path the solver takes. An
+  analytic Jacobian would be the next step, and it changes answers in the last digits.
+- The draws themselves, now about half the vanishing-point search: drawing them any faster
+  draws other lines.
+- A vault's band fit (0.8 s on Worcester, its chance estimate 401 fits) and its rib fits are
+  arithmetic already.
+- Big photographs: Detect edges reads every pixel, so a 12-megapixel photograph takes several
+  times what these test pictures do. Scaling it down first would change the answers, which
+  makes it a choice to ask about, not an optimization.
+- The page: nothing to gain at these sizes.
+
+**977 passed, 0 failed.**
+
+## 59. "try optimizing further" — the same answers again, sooner still — 2026-11-11
+
+*The request:*
+
+> try optimizing further
+
+### 59.1 What was left
+
+After §58, the camera fit spent 70% of its time on scipy's numeric Jacobian, with every
+column a separate pass over the lines. `rng.choice` was half of the vanishing-point search.
+On a vault, two things took most of the time: the curves were read one at a time, 150
+times, and the band fit was asked 52 half bays one at a time, 401 times. `arctan2` costs
+18 ns an element, against 0.2 to 0.8 for everything else in an angle test. Most of the
+searches only ask whether an angle is under a tolerance.
+
+### 59.2 What changed
+
+The rule is the same as §58: the same arithmetic in the same order, or work that provably
+cannot change what is kept. Before relying on them, three facts were tested here:
+
+- numpy's sin, cos, exp, arctan2 and hypot give each element the same answer, alone or in an
+  array of any shape;
+- stacked matmul is matmul slice by slice;
+- plain `a*a + b*b + c*c` equals numpy's 3-vector dot.
+
+The changes:
+
+- **Camera fit.**
+  - A callable Jacobian with scipy's own two-point steps and differences, so least_squares
+    walks the same path.
+  - Every step is worked in one pass: `_vps_rows` is `_vps_from` for a stack of parameter
+    rows (identical to the byte over 3600 stacks in every mode and pin). `_moves` is
+    `_move_px` for each line against its own family's vanishing point, all families at once.
+- **Vanishing-point search.**
+  - `_draws` is numpy's own `choice(n, 2, replace=False, p)`, with its uniforms drawn
+    2×iters at once. It gives the same pairs and leaves the generator in the same state
+    (200 random cases).
+  - A pair drawn again, either way round, crosses to the same point negated with the same
+    score, and a tie never displaces the best, so repeats are skipped.
+  - The rest is scored a block of draws at a time. `_hits` settles each line by its tangent
+    when it clears the tolerance by a millionth, and asks `arctan2` only about the others.
+  - A matrix product estimates every draw's score. It is a sum in another order, so it only
+    chooses which draws could beat the best. Those are summed as before.
+- **Joining.** A pair with one end already off the line fails anyway, so that end is tested
+  first. On Worcester, 680,000 pairs come down to a few thousand before the rest is worked,
+  in the same order.
+- **Vault.**
+  - `_rows` reads every curve in one pass, binned by curve and half degree. bincount adds a
+    bin's points in the order one curve alone did.
+  - `_meets` takes a row of grid cells at once through `_hits`, and checks a new point
+    against all the found ones in one array.
+  - `_bands` takes every half bay at once, a plane of the stack each.
+
+### 59.3 The same answers, and the times
+
+Each piece was checked against the committed code:
+
+| piece | inputs | result |
+|---|---|---|
+| the search | 36 calls: 9 pictures, seeds 0–2 and a wider tolerance | every point and mask identical |
+| joining | 9 pictures × 2 gap settings | identical |
+| `_rows` | 302 calls | identical to the byte |
+| `_meets` | the vault pictures | identical |
+| `_bands` | Worcester's 401 calls | identical |
+
+The bench's 24 answers are all identical to the last bit, against the baseline taken before
+§58.
+
+| ms | §58 before | §58 after | now |
+|---|---|---|---|
+| Detect edges, 4.jpg | 1792 | 988 | 451 |
+| 1.jpg | 1513 | 676 | 233 |
+| 2.jpg | 1621 | 823 | 304 |
+| 3.jpg | 1093 | 534 | 202 |
+| 5.jpg | 1552 | 968 | 397 |
+| Worcester | 6236 | 3915 | 2361 |
+| shadowtest.png | 601 | 296 | 70 |
+| fspy_untitled.jpg | 1341 | 707 | 244 |
+| Consensus, fspy_untitled | 1015 | 607 | 199 |
+| Consensus, shadowtest | 194 | 113 | 39 |
+| Consensus, 4.jpg | 124 | 86 | 41 |
+
+By piece:
+
+| ms | before | now |
+|---|---|---|
+| the search on 4.jpg | 316 | 20 |
+| the search on Worcester | 452 | 44 |
+| joining, over the 18 runs | 1664 | 875 |
+| `_rows` | 433 | 164 |
+| `_meets` | 474 | 153 |
+| `_bands` | 656 | 355 |
+
+On the page, launched by `run_mac.command` on a spare port:
+
+| | before | now |
+|---|---|---|
+| Detect edges, 4.jpg | 1.03 s | 463 ms |
+| Detect edges, fspy_untitled | 0.74 s | 251 ms |
+| Detect edges, Worcester | 4.2 s | 2.40 s |
+| Consensus on fspy's marks | 0.63 s | 208 ms |
+
+- Worcester still reads "Flat ribs: 11".
+- Check answers. The two PDFs took 370 ms and 72 ms.
+- The console is clean.
+
+### 59.4 Not done
+
+- What is left of the camera fit is a few long solver runs on axis assignments that lose. One
+  of Worcester's starts takes 3268 evaluations, and several of 4.jpg's reach the 300 cap.
+  Stopping them sooner would change which camera can win.
+- The moves themselves need the angle, not only whether it is under a tolerance, so
+  `arctan2` stays in the fit. On Worcester's hundreds of lines that is now most of the fit.
+- The rib fits' least squares (0.45 s on Worcester) is LAPACK's. A solve that used the
+  matrix's block shape would change the last bits.
+- LSD itself, 0.1 to 0.15 s, is OpenCV's.
+
+**977 passed, 0 failed.**
+
+## 60. "try more" — a third pass, the same answers — 2026-11-11
+
+*The request:*
+
+> try more
+
+### 60.1 What changed
+
+The rule from §58 and §59 holds: the same arithmetic in the same order, or work that
+provably cannot change what is kept. Where one piece can't be the same to the bit (the rib
+fit's cost), it is guarded so that what is reported is.
+
+- **Rib fit's cost (`_shape_res`).** §59.4 left LAPACK's least squares at 0.45 s on
+  Worcester: 2n + 3 columns, one offset and one slope per rib and the shared shape. Each
+  rib's offset and slope are now taken out first (means by bincount, then the slope
+  projected out), which leaves a 3-column solve. That is the same least squares, but it
+  agrees with lstsq only to about 5e-13, not to the bit. So:
+  - The costs meet one test, `c <= CLOSE_FIT * min`. If any of them lies within 1e-9 of
+    that line, every cost is worked again by lstsq.
+  - The point that is taken has its cost recomputed by lstsq, so `rms_px` is exact.
+- **`_meets`.** The lines are weighted once, not once per candidate inside `vp.fit`, about
+  1500 times.
+- **`_within`.** A mask instead of `np.unique`. A point near ten of a curve's points comes
+  back ten times, so unique sorted a long list (0.14 s → 0.09 s on Worcester).
+- **Rule fit (`_miss`).** Each rib is measured against every rib of the rule in one pass,
+  not 4997 calls. Each mean is still `np.mean` over its own points. `np.add.reduceat`
+  would sum in another order and was not used.
+- **Joining (`vp._join`).** The first filter takes x and y as separate columns. A sum over
+  a 2-wide axis took six times as long and gives the same bits, apart from the sign of zero,
+  which the test cannot see.
+- **`rhythm.conic`.** For 6 points or more, `svd(full_matrices=False)`: the same Vt bits
+  without an m × m U. Under 6 points only the full SVD has the null row, so that case is
+  unchanged. The same change was tried in `vp.fit` and not kept: there m < n happens, and
+  230 of 3908 results changed.
+
+### 60.2 The same answers
+
+| check | cases | result |
+|---|---|---|
+| `vault()` against HEAD | 9 pictures × 7 crops and scales = 63 | identical |
+| `/api/detect` with HEAD's arches | 7 pictures × 7 crops and scales = 49, 8 with ribs | identical to the byte |
+| the bench | 24 answers | identical to the baseline from before §58 |
+
+**977 passed, 0 failed**, in 1:08 (1:52 this morning).
+
+On the page, launched by `run_mac.command` on 8831:
+
+- Worcester: Detect edges answered in 2.0 s, with 6 families, 741 segments and 41 ribs.
+- 4.jpg: 3 families, 248 segments and 1 arch. Consensus on its marks gives 1249.6,
+  "already consistent".
+- These are the baseline's figures. The console is clean.
+
+### 60.3 Times
+
+Detect edges, cold. The lsd memo holds one picture and the pictures cycle, so no call hits
+it. Each figure is the median of 3 rounds, best of 2 runs. HEAD's column was run alongside,
+at a load average of about 6.
+
+| ms | HEAD (before §58) | after §59 | now |
+|---|---|---|---|
+| 4.jpg | 1672 | 451 | 440 |
+| 1.jpg | 1260 | 233 | 212 |
+| 2.jpg | 1422 | 304 | 282 |
+| 3.jpg | 1062 | 202 | 197 |
+| 5.jpg | 1528 | 397 | 342 |
+| Worcester | 6102 | 2361 | 1827 |
+| shadowtest | 582 | 70 | 72 |
+| fspy_untitled | 1288 | 244 | 242 |
+
+Worcester gained the most (−23%), then 5.jpg (−14%), because the vault is where this pass
+worked. Across the 63 crops `vault()` takes 3.9 s, against 17.1 s at HEAD.
+
+### 60.4 Not done
+
+- **The camera fit's last trims.** At most 8%, by fusing small numpy calls. It is bound by
+  per-call overhead, about 0.3 µs an operation. `leastsq` walks the identical path but
+  saves only 1%.
+- **`_bands`.** Bound by `exp` throughput.
+- **`_rows` as one flat pass.** About 60 ms, on vaults only.
+- **`_seeds` and `_walk`.** A graph walk in Python.
+- **Fits in parallel processes.** Too much machinery for the gain.
+- **LSD.** OpenCV's, a fixed cost.
+
+## 61. "look for other things you could optimize" — a fourth pass, the same answers — 2026-11-12
+
+*The request:*
+
+> look for other things you could optimize
+
+### 61.1 What changed
+
+The same rule as §58–§60: the same arithmetic in the same order, or work that provably
+cannot change what is kept.
+
+- **`vp.drawn` (the 200 resamples behind a point's spread).** The draws are taken as
+  before, then every resample's fit is solved in one stacked SVD. This is exact because
+  `_weighted` works row by row, a stack is solved slice by slice, and with 3 rows or more
+  the reduced SVD has the same last row. 4 lines take 1.5 ms instead of 8.
+- **`_traced` (edges walked for the vault's copies).** The contours are walked as whole
+  arrays: a run is the pixels met for the first time, cut where one comes round again or a
+  contour ends. Before, a set of seen pixels was kept one pixel at a time. It is about 16%
+  faster.
+- **`_row_medians`, in place of `np.nanmedian(X, axis=1)`.** For short rows numpy goes
+  through masked arrays, with a warning per all-NaN row. Now NaN is sorted last as inf,
+  and the middle pair is summed the way `ma.median` sums it, which turns −0 into +0. A
+  table takes 33 µs instead of 158.
+- **`_apart`.** A curve's first row is held against all the rows after it in one median,
+  not one median a row. The pairwise table would be 10% faster again, but it costs
+  n² × rays of memory, and the rows aren't capped (traced curves are added), so it wasn't
+  used.
+- **Launchers.** They poll for the server every 0.2 s, for up to 60 s, not every second.
+  The page opens as soon as the server answers.
+
+### 61.2 The same answers
+
+| check | cases | result |
+|---|---|---|
+| `drawn` against the per-resample loop | 1800 random sets, 1500 against HEAD, the degenerate ones | identical |
+| `/api/fit_vp` replays | 34, with and without tidied | identical |
+| `_traced` against HEAD | 60 pictures and crops | identical |
+| `_row_medians` against `np.nanmedian` | 3000 random tables, 24,360 from the self-check | identical |
+| `_apart` against HEAD | 17,961 sets from the self-check, 3000 random | identical |
+| `_copies` against HEAD | its 21 calls in the self-check | identical |
+| `/api/detect` with HEAD's arches | 7 pictures × 7 crops and scales = 49, 22 with ribs | identical to the byte |
+| the bench | 24 answers | identical to the baseline from before §58 |
+
+**977 passed, 0 failed**, in 0:59 (1:08 after §60, 1:52 before §60).
+
+On the page, launched by `run_mac.command` on 8831:
+
+- 4.jpg: 3 families and 248 segments.
+- 4.jpg's marks: both family fits are "ok". Consensus gives 1249.6, "already consistent".
+- Worcester: 6 families, 741 segments, 41 ribs, "sorted", in 2.0 s.
+- These are the baseline's figures. After a reload the console is clean.
+
+### 61.3 Times
+
+- **`_copies`.** 28.1 s at HEAD, now 16.6 s over its 21 calls. It was most of the
+  self-check, which is why the self-check gained.
+- **`_apart`.** 4.0 s, now 2.7 s.
+- **The 49 crops of 61.2.** Detect takes 50.3 s now, against 99.1 s with HEAD's arches.
+  This includes §58–§60.
+- **Cold Detect on the whole pictures.** Unchanged from §60.3, within noise. `repeats`,
+  where `_traced` and `_copies` run, is reached only when the sort doesn't hold: on crops
+  and on vaults whose rule fails.
+
+### 61.4 Not done
+
+- **`_runs` skipped when nothing can change.** About 7 ms.
+- **`_links` shared between callers.** About 11 ms.
+- **`_within` batched.** It runs inside an iterative loop.
+- **Lighter PNG compression.** 100 ms saved for twice the size.
+- **The PDF export warmed at startup.** 280 ms on the first PDF only, and it would compete
+  with startup.
+- **A cache of decoded pictures.** Decoding is cheap.
+- **The camera fit.** Bound by per-call overhead (§60.4).
+- **LSD.** A fixed cost.
+- **`/api/testdata`.** 51 ms, once per page load.
+- **The front end.** Its paints take 0.2 ms.
+
+## 62. "continue optimization" — a fifth pass, the same answers — 2026-11-12
+
+*The request:*
+
+> continue optimization
+
+### 62.1 What changed
+
+The same rule as §58–§61: the same arithmetic in the same order.
+
+- **`pattern.lattice` (hundreds of calls in a pattern's Check).** The cross products are
+  worked term by term in Python floats. `np.cross` on two 3-vectors is the same
+  `a*b - c*d` for each component, so the bits are the same, at a tenth of its cost. The
+  function is 6.7× faster, and `pattern.check` is 3× faster.
+- **`rhythm.curve_off`.** The distance table is `dx*dx + dy*dy`, which is what `norm`
+  computes for two components. The root is taken once, of the largest nearest distance:
+  sqrt is monotone, so this gives the same number. 6.6× faster.
+- **`arches._links` / `_runs` (joining pieces into runs).** Pieces come in pairs, each the
+  other reversed, so a piece's start is its pair's end. One tree of ends, queried against
+  itself, gives the same pairs at the same distances, and half the tree building. A
+  piece's links are grouped by one stable sort. The order inside `_walk` doesn't matter,
+  because it takes the `min` over distinct (cost, piece, turn). In `_runs`, a piece joined
+  at neither end is skipped when a run needs two pieces or more. About a third of pieces
+  are like that.
+- **`arches._along` (points every 6 px along pieces).** It made one `np.linspace` per
+  piece, 165k calls over the crops. Now every piece is done at once, with linspace's own
+  arithmetic: `i * (d / div) + start`, or `(i / div) * d` when a step component is zero,
+  and the last point set to the end itself. 2× faster for 5 pieces, 12–15× for hundreds.
+
+### 62.2 The same answers
+
+| check | cases | result |
+|---|---|---|
+| `lattice` and `pattern.check` against HEAD | 300 checks | identical |
+| `curve_off` against HEAD | the self-check's 180 calls, 2000 random curves | identical |
+| `_runs` against HEAD | 237 inputs from Detect on the crops | identical |
+| `_along` against the per-piece linspace | 3000 random sets, with level, upright and zero-length pieces and denormal steps | identical |
+| `/api/detect` with HEAD's arches | 7 pictures × 7 crops and scales = 49, 22 with ribs | identical to the byte |
+| `_copies` against HEAD | its 21 calls in the self-check | identical |
+| the bench | 24 answers | identical to the baseline from before §58 |
+
+**977 passed, 0 failed.**
+
+On the page, launched by `run_mac.command` on 8831:
+
+- 4.jpg: 248 segments, 3 families.
+- 4.jpg's marks: both family fits are "ok". Consensus on three points gives 1249.6, and
+  on two gives 1266.1. Both are "already consistent".
+- Worcester: 741 segments, 6 families, 41 ribs, "sorted", in 1.8 s (2.0 s at §61).
+- After a reload the console is clean.
+
+### 62.3 Times
+
+- **`_runs`.** 3.73 s at HEAD over its 237 inputs, now 2.80 s.
+- **The 49 crops of 62.2.** Detect takes 47.1 s now (50.3 s at §61), against 94.8 s with
+  HEAD's arches.
+- **`_copies`.** 26.3 s at HEAD, now 15.5 s. The change since §61 is noise.
+
+### 62.4 Not done
+
+- **Trims to the camera fit.** A Jacobian takes about 50 µs and a residual about 24 µs,
+  mostly per-call overhead. Every trim tried added up to 3%, so they were reverted.
+- **Pruning LM runs against the best so far.** A run's cost only falls, so a run cut
+  early could still have won. That isn't exact.
+- **Repeated starts in the fit.** None were found to merge.
+- **Masking `exp` in `_bands`.** Every element is in range, so no work would be skipped.
+- **The PDF.** It is bound by matplotlib and fontTools.
+- **LSD.** A fixed cost.
+- **The small SVDs in `conic`, `_join` and `_meets`.** About 1% each.
+- **Sending Detect's guess in its own request.** The page would show it sooner, but it
+  changes the API flow. That needs asking first.
+
+## 63. "optimize for speed and performance" — a sixth pass, the same answers — 2026-12-08
+
+*The request:*
+
+> optimize for speed and performance
+
+### 63.1 Where the time is now
+
+The scratch harness of §58–§62 was gone, so it was rebuilt. The page's own requests were
+captured again on 8831 (Detect, the fits, Plan, Check, Consensus and the PDF for 4.jpg,
+5point, fspy_untitled, shadowtest and Worcester: 38 requests). They were replayed at HEAD
+and now. All 33 answers are identical to HEAD, so the baseline is HEAD itself.
+
+| | HEAD | before this pass | now |
+|---|---|---|---|
+| Detect, the nine test pictures, cold | 17.6 s | 4.0 s | — |
+| The 38 requests replayed | 14.1 s | 4.3 s | 3.9 s |
+
+What is left:
+- **The camera guess.** It is half of Detect on a picture without a vault: 43 LM runs a
+  picture, each residual a dozen numpy calls on a few dozen numbers.
+- **The vault.** `_bands` is 0.37 s of Worcester's 1.8 s. Its `exp` is 147 of 330 µs a
+  side, and every argument is in range (down to −86), so no work can be skipped.
+- **LSD.** A fixed cost.
+
+### 63.2 What changed
+
+- **`consensus._lm` (the camera fit's LM runs).** They go to MINPACK through `leastsq`
+  instead of `least_squares`. It is the same `_lmder` call with the same arguments: factor
+  100, no diag, the three tolerances at 1e-8, and the same maxfev. So it takes the same
+  steps to the same x and residuals, without the wrapper that copied and compared x at
+  every call. The refusals of `least_squares` are kept:
+  - residuals that are not finite at the start raise in `_lm`;
+  - fewer residuals than unknowns raise in `leastsq`.
+
+  The level fit (consensus.py:440) stays on `least_squares`. It has no Jacobian of its own,
+  and `leastsq` would leave the differencing to MINPACK, which is not scipy's arithmetic.
+- **`curvi._x`, in place of `np.cross` in `_frames`.** The same three products and
+  differences, without numpy's axis shuffling. It was a third of a 5-point fit.
+
+### 63.3 The same answers
+
+| check | cases | result |
+|---|---|---|
+| `_lm` against `least_squares`, on every call in the self-check | 2320 fits | x and residuals identical, the same calls raise |
+| `_x` against `np.cross`, on every call in the self-check, and random | 8430 + 20,000 | identical |
+| Detect with `least_squares` and with `leastsq` | the nine test pictures, twice | identical to the byte |
+| the 38 page requests against HEAD | 33 answers, 5 PDFs | identical; PDFs the same size |
+
+**977 passed, 0 failed.**
+
+On the page, launched by `run_mac.command` on 8831:
+
+- 4.jpg: 248 segments, 3 families. Consensus gives 1249.6, "already consistent".
+- 5point: Consensus gives five-point, "already consistent".
+- Worcester: 741 segments, 6 families, 41 ribs, "sorted".
+- After a reload the console is clean.
+
+### 63.4 Times
+
+| request | before | now |
+|---|---|---|
+| Consensus, 4.jpg | 42.0 ms | 35.1 ms |
+| Consensus, shadowtest | 40.3 ms | 33.5 ms |
+| Consensus, fspy_untitled | 198.2 ms | 164.6 ms |
+| Consensus, Worcester | 17.6 ms | 14.6 ms |
+| Consensus, 5point (5-point) | 107.2 ms | 87.4 ms |
+| Detect, 4.jpg / 5point / Worcester | 437 / 506 / 1794 ms | 391 / 450 / 1686 ms |
+
+### 63.5 Not done
+
+- **Running Detect's stages side by side.** The lines go to the vault and its read on one
+  side, and to the families and the camera guess on the other. The guess's three types are
+  also independent of each other. It would need a process pool, because these stages are
+  bound by the interpreter lock. It would save at most about 0.45 s on Worcester, and
+  little on a picture without a vault. The answers would be the same, but it adds a pool of
+  worker processes and their memory. That needs asking first.
+- **Pruning LM runs, or fewer starts.** Not exact (§62.4). Every type's cost is reported,
+  so every fit is used.
+- **A one-pass Jacobian for the 5-point fit, as `_jac` does for the camera.** It would
+  only help 5-point consensus, now 87 ms, and it isn't near the top of the self-check.
+- **`_members` (finding copies).** About 5% of Detect on crops, and only where the sort
+  fails.
+- **Warming the PDF export at startup.** The first PDF takes 0.4 s, later ones 0.1 s. As
+  in §61.4, warming it would compete with the first Detect.

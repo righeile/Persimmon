@@ -1,4 +1,7 @@
 """Linear-perspective check: lines -> vanishing points -> per-line residual."""
+import itertools
+import math
+import zlib
 import cv2, numpy as np
 
 def lines(img, min_len=40, clahe=True, join=0.015):
@@ -18,7 +21,7 @@ def lines(img, min_len=40, clahe=True, join=0.015):
         else (cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img)
     if clahe:
         g = cv2.createCLAHE(3.0, (8, 8)).apply(g)
-    segs = cv2.createLineSegmentDetector().detect(g)[0]
+    segs = lsd(g)
     if segs is None: return np.zeros((0, 4)), g
     s = segs.reshape(-1, 4).astype(float)
     diag = float(np.hypot(*g.shape[:2]))
@@ -27,6 +30,26 @@ def lines(img, min_len=40, clahe=True, join=0.015):
     if join > 0:
         s = _join(s, gap=join * diag)
     return s[_len(s) >= min_len], g
+
+
+_lsd = (None, None)
+
+
+def lsd(g):
+    """LSD's own segments in the grey picture g, or None; read-only.
+
+    Detect edges asks three times about one picture -- its lines, its arches
+    and a vault's ribs -- so the last answer is kept, keyed by the picture's
+    contents: 0.17 s a time on Worcester."""
+    global _lsd
+    key = (g.shape, zlib.crc32(np.ascontiguousarray(g)))
+    k, s = _lsd
+    if k != key:
+        s = cv2.createLineSegmentDetector().detect(g)[0]
+        if s is not None:
+            s.flags.writeable = False
+        _lsd = (key, s)
+    return s
 
 
 def _len(s):
@@ -64,8 +87,15 @@ def _join(s, gap, off=1.0, overlap=2.0):
         L = _len(s)
         u = (s[:, 2:] - s[:, :2]) / L[:, None]
         nrm = np.c_[-u[:, 1], u[:, 0]]
+        # one end off the line already fails `ok`: Worcester's 680k pairs come
+        # to a few thousand before the rest is worked, in the same order; a
+        # column at a time, for a sum over a 2-wide axis took 6 times as long
+        x, y, nx, ny = s[:, 0].copy(), s[:, 1].copy(), nrm[:, 0].copy(), nrm[:, 1].copy()
+        d1 = (x[J] - x[I]) * nx[I] + (y[J] - y[I]) * ny[I]
+        m = np.abs(d1) < 3 * off + 1
+        I, J, d1 = I[m], J[m], d1[m]
         p = s[I, :2]
-        d1, d2 = ((s[J, :2] - p) * nrm[I]).sum(1), ((s[J, 2:] - p) * nrm[I]).sum(1)
+        d2 = ((s[J, 2:] - p) * nrm[I]).sum(1)
         t1, t2 = ((s[J, :2] - p) * u[I]).sum(1), ((s[J, 2:] - p) * u[I]).sum(1)
         g = np.maximum(np.minimum(t1, t2) - L[I], -np.maximum(t1, t2))   # < 0 overlaps
         ok = (np.maximum(np.abs(d1), np.abs(d2)) < 3 * off + 1) & (g < gap) & (g > -overlap)
@@ -74,12 +104,12 @@ def _join(s, gap, off=1.0, overlap=2.0):
         for k in np.flatnonzero(ok)[np.argsort(g[ok])]:      # nearest first
             i, j = I[k], J[k]
             if used[i] or used[j]: continue
-            P, w = np.r_[pts[i], pts[j]], np.r_[wts[i], wts[j]]
+            P, w = np.concatenate((pts[i], pts[j])), np.concatenate((wts[i], wts[j]))
             c = (P * w[:, None]).sum(0) / w.sum()
             d = np.linalg.svd((P - c) * np.sqrt(w)[:, None], full_matrices=False)[2][0]
             if np.abs((P - c) @ np.array([-d[1], d[0]])).max() > off: continue
             t = (P - c) @ d
-            new.append((np.r_[c + t.min() * d, c + t.max() * d], P, w))
+            new.append((np.concatenate((c + t.min() * d, c + t.max() * d)), P, w))
             used[i] = used[j] = True
         if not new: break
         keep = np.flatnonzero(~used)
@@ -88,16 +118,41 @@ def _join(s, gap, off=1.0, overlap=2.0):
         wts = [wts[i] for i in keep] + [w for _, _, w in new]
     return s
 
+def _hits(mx, my, dx, dy, V, tol):
+    """_deg(mx, my, dx, dy, v) < tol for each row v of V, one row of lines a
+    point, the same masks, tol under 90. arctan2 costs nineteen times all the
+    rest, so a line clear of tol by a millionth is settled by its tangent and
+    only the others are asked."""
+    far = np.abs(V[:, 2:]) < 1e-9
+    with np.errstate(divide="ignore", invalid="ignore"):
+        rx = np.where(far, V[:, :1], V[:, :1] / V[:, 2:] - mx)
+        ry = np.where(far, V[:, 1:2], V[:, 1:2] / V[:, 2:] - my)
+    c, dot = np.abs(dx * ry - dy * rx), np.abs(dx * rx + dy * ry)
+    t = math.tan(math.radians(tol))
+    yes, no = c < dot * (t * (1 - 1e-6)), c > dot * (t * (1 + 1e-6))
+    edge = ~(yes | no)
+    if edge.any():
+        yes[edge] = np.degrees(np.arctan2(c[edge], dot[edge])) < tol
+    return yes
+
 def resid_deg(s, vp):
     """Angle between each segment and the ray from its midpoint to vp, degrees."""
-    mx, my = (s[:, 0] + s[:, 2]) / 2, (s[:, 1] + s[:, 3]) / 2
-    d = np.stack([s[:, 2] - s[:, 0], s[:, 3] - s[:, 1]], 1)
+    return _deg(*_halves(s), vp)
+
+
+def _halves(s):
+    """Each segment's midpoint and run: mx, my, dx, dy."""
+    return (s[:, 0] + s[:, 2]) / 2, (s[:, 1] + s[:, 3]) / 2, s[:, 2] - s[:, 0], s[:, 3] - s[:, 1]
+
+
+def _deg(mx, my, dx, dy, vp):
+    """resid_deg, on segments already halved."""
     if abs(vp[2]) < 1e-9:                      # vp at infinity: parallel family
-        r = np.broadcast_to(vp[:2], d.shape)
+        rx, ry = vp[0], vp[1]
     else:
-        r = np.stack([vp[0] / vp[2] - mx, vp[1] / vp[2] - my], 1)
-    c = np.abs(d[:, 0] * r[:, 1] - d[:, 1] * r[:, 0])
-    dot = np.abs(d[:, 0] * r[:, 0] + d[:, 1] * r[:, 1])
+        rx, ry = vp[0] / vp[2] - mx, vp[1] / vp[2] - my
+    c = np.abs(dx * ry - dy * rx)
+    dot = np.abs(dx * rx + dy * ry)
     return np.degrees(np.arctan2(c, dot))
 
 def fit(s, idx=None):
@@ -112,18 +167,27 @@ def fit(s, idx=None):
 
 
 def drawn(s, jit=0.0):
-    """The point of segments `s` over 200 resamples of them, `jit` px put back on each end."""
-    out = []
-    if len(s) >= 3:
-        rng = np.random.default_rng(0)
-        for _ in range(200):
-            k = rng.integers(0, len(s), len(s))
-            if len(np.unique(k)) < 2:
-                continue
-            w = fit(s[k] + rng.normal(0.0, jit, (len(k), 4)) if jit else s[k])
-            if abs(w[2]) > 1e-12:
-                out.append(w[:2] / w[2])
-    return out
+    """The point of segments `s` over 200 resamples of them, `jit` px put back on each end.
+
+    The draws as they always were, then every resample's `fit` in one stacked
+    SVD: _weighted works row by row, a stack is solved slice by slice, and with
+    3 rows or more the reduced SVD has the same last row. 1800 random sets came
+    out the same to the bit, and 4 lines take 1.5 ms instead of 8."""
+    if len(s) < 3:
+        return []
+    rng, K, D = np.random.default_rng(0), [], []
+    for _ in range(200):
+        k = rng.integers(0, len(s), len(s))
+        if len(np.unique(k)) < 2:
+            continue
+        K.append(k)
+        if jit:
+            D.append(rng.normal(0.0, jit, (len(k), 4)))
+    if not K:
+        return []
+    K = np.array(K)
+    H = _weighted((s[K] + np.array(D)).reshape(-1, 4)).reshape(*K.shape, 3) if jit else _weighted(s)[K]
+    return [w[:2] / w[2] for w in np.linalg.svd(H, full_matrices=False)[2][:, -1] if abs(w[2]) > 1e-12]
 
 
 def _weighted(s, idx=None):
@@ -286,6 +350,31 @@ def _homog(s):
     p2 = np.c_[s[:, 2:], np.ones(len(s))]
     return np.cross(p1, p2)
 
+def _draws(rng, p, iters):
+    """rng.choice(len(p), 2, replace=False, p=p), `iters` times over: numpy's
+    own algorithm with its uniforms drawn 2*iters at once and looked up in one
+    pass. The same pairs, and the same rng afterwards; a draw cost 15 us."""
+    if np.count_nonzero(p > 0) < 2:
+        rng.choice(len(p), 2, replace=False, p=p)          # raises, as it always did
+    cdf = np.cumsum(p)
+    cdf /= cdf[-1]
+    x = rng.random(2 * iters)
+
+    def more():                 # a repeat draws one uniform more than 2*iters
+        while True:
+            u = rng.random(1)
+            yield u[0], int(cdf.searchsorted(u, "right")[0])
+    u = itertools.chain(zip(x.tolist(), cdf.searchsorted(x, "right").tolist()), more())
+    for _ in range(iters):
+        (_, a), (_, b) = next(u), next(u)
+        if a == b:              # numpy's second round: a's weight out, one uniform
+            q = p.copy()
+            q[a] = 0
+            c = np.cumsum(q)
+            c /= c[-1]
+            b = int(c.searchsorted(next(u)[0], "right"))
+        yield a, b
+
 def vps(s, size, n=3, tol=1.5, iters=3000, min_inl=4, floor=0.7, seed=0, known=None):
     """Sequential RANSAC. Returns [(vp, inlier_mask)]; leftovers stay unassigned.
 
@@ -309,17 +398,31 @@ def vps(s, size, n=3, tol=1.5, iters=3000, min_inl=4, floor=0.7, seed=0, known=N
     for _ in range(n - len(out)):
         idx = np.flatnonzero(free)
         if len(idx) < min_inl: break
-        H = _homog(s[idx])
-        p = L[idx] / L[idx].sum()
-        best = (0.0, None)
-        for _ in range(iters):
-            a, b = rng.choice(len(idx), 2, replace=False, p=p)
-            v = np.cross(H[a], H[b])
-            if np.linalg.norm(v) < 1e-12: continue
-            sc = L[idx][resid_deg(s[idx], v) < tol].sum()
-            if sc > best[0]: best = (sc, v)
+        # every draw first, a pair drawn again dropped: either way round it
+        # crosses to the same point (negated) with the same score, and a tie
+        # never displaces the best. Then a block of draws scored at once.
+        Li, (mx, my, dx, dy), H = L[idx], _halves(s[idx]), _homog(s[idx])
+        seen = {}
+        for a, b in _draws(rng, Li / Li.sum(), iters):
+            seen.setdefault((min(a, b), max(a, b)), (a, b))
+        a, b = np.array(list(seen.values())).T
+        A, B = H[a], H[b]
+        V = np.c_[A[:, 1] * B[:, 2] - A[:, 2] * B[:, 1],    # np.cross, term for term
+                  A[:, 2] * B[:, 0] - A[:, 0] * B[:, 2],
+                  A[:, 0] * B[:, 1] - A[:, 1] * B[:, 0]]
+        live = ~(np.sqrt(V[:, 0] * V[:, 0] + V[:, 1] * V[:, 1] + V[:, 2] * V[:, 2]) < 1e-12)
+        best, slack, step = (0.0, None), 1e-9 * Li.sum(), max(1, 2 ** 18 // len(idx))
+        for k in range(0, len(V), step):
+            on = _hits(mx, my, dx, dy, V[k:k + step], tol)
+            # a matrix product is a sum in another order, so it only says which
+            # draws could beat the best; those are summed as Li[on].sum() was
+            est = on @ Li + slack
+            for r in np.flatnonzero(live[k:k + step] & (est > best[0])).tolist():
+                if est[r] <= best[0]: continue
+                sc = Li[on[r]].sum()
+                if sc > best[0]: best = (sc, V[k + r])
         if best[1] is None: break
-        v = best[1]
+        v = np.array(best[1])
         for _ in range(5):                      # refit through the inliers
             m = resid_deg(s[idx], v) < tol
             if m.sum() < 2: break

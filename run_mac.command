@@ -82,7 +82,7 @@ echo
 APP_PID=$!
 trap 'kill "$APP_PID" 2>/dev/null' EXIT INT TERM
 
-for _ in $(seq 1 60); do
+for _ in $(seq 1 300); do
     if curl -sf "$URL/api/health" >/dev/null 2>&1; then
         open "$URL"
         break
@@ -91,7 +91,7 @@ for _ in $(seq 1 60); do
         echo "The app stopped while starting up. See the messages above."
         hold
     fi
-    sleep 1
+    sleep 0.2
 done
 
 wait "$APP_PID"

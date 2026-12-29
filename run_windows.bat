@@ -44,9 +44,9 @@ for ($n = 0; $n -lt 20; $n++) {
 # Open the browser once the server answers.
 $null = Start-Job -ArgumentList $port -ScriptBlock {
     param($port)
-    for ($i = 0; $i -lt 120; $i++) {
+    for ($i = 0; $i -lt 300; $i++) {
         try { [Net.Sockets.TcpClient]::new('127.0.0.1', $port).Close(); Start-Process "http://127.0.0.1:$port"; return }
-        catch { Start-Sleep -Milliseconds 500 }
+        catch { Start-Sleep -Milliseconds 200 }
     }
 }
 & python $server --port $port
