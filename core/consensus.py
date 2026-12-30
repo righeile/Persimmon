@@ -936,10 +936,15 @@ def fit(families, *, image_size=None, pp_fixed=None, free_pp=True,
             "of vision to two different vanishing points. The drawing does "
             f"reconcile as {mode}-point, but it would reconcile just as well "
             "for any lens, so the fitted value is the solver's starting guess "
-            "rather than a measurement. A drawing like this is really "
-            "one-point; check it as one-point, or mark the diagonals of floor "
-            "or ceiling squares, whose vanishing point sits f away from the "
-            "centre of vision along the horizon.")
+            "rather than a measurement. " +
+            # with one of the two marked, the other is what is missing
+            ("Two-point has two horizontal vanishing points and only one of "
+             "them is marked: mark lines that run the other way."
+             if mode == "two" and sum(AXIS[a] != "upright" for a in axes) < 2 else
+             "A drawing like this is really "
+             "one-point; check it as one-point, or mark the diagonals of floor "
+             "or ceiling squares, whose vanishing point sits f away from the "
+             "centre of vision along the horizon."))
         cond["focal_fitted_but_unmeasured"] = round(float(f), 1)
     elif f is not None:
         cond["focal_from"] = {n: round(d, 1) for n, d in usable}
@@ -1015,7 +1020,9 @@ def fit(families, *, image_size=None, pp_fixed=None, free_pp=True,
     # The verdict is about the DRAWING, not the fit. If every line is already
     # within marking accuracy of a consistent perspective, there is nothing to
     # rectify and saying otherwise would send someone to redraw a correct line.
-    value = None if f is None else round(float(f), 1)
+    # A lens the text refuses is no headline either: it printed 1202604.3 px
+    # above its own refusal on testdata/4.jpg.
+    value = None if cond["focal_px"] is None else round(float(f), 1)
     if float(allmv.max()) <= mark:
         if cond["redundancy"] <= 0:
             # Every line fits because none has anything to disagree with: the
@@ -1248,6 +1255,74 @@ def guess(families, vps, *, image_size, pp=None, along=None):
         if mode != "one":
             cond["tilt_deg"] = round(float(np.degrees(np.arcsin(np.clip(u[2], -1, 1)))), 2)
     return {"value": mode, "verdict": f"{MODES.index(mode) + 1}-point", "conditioning": cond}
+
+
+ASTRAY_DEG = 20.0      # a line further than this from every point is meant to slope
+ASTRAY_LUCK = 0.4      # how many lines luck may be expected to bring as near
+
+
+def astray(segments, vps, *, image_size, marked=None):
+    """The lines that nearly run to a vanishing point: the ones that look wrong.
+
+    A detected family is made of lines that already meet its point, so nothing
+    inside it can say that one of them is misdrawn. The lines left over can.
+    `segments` are those, and `vps` the homogeneous points they are held
+    against, by name. A line is named when turning it to its nearest point
+    costs more than a mark and it is nearer than luck would bring it: a line
+    drawn at random passes within b degrees of one of k points 2kb times in
+    180, so of n lines as long that run nowhere, 2kbn/180 do. Without that
+    count a paneled wall names a dozen of its mouldings.
+
+    The two edges of one stroke, and its pieces, are one line, and the longest
+    speaks. So are the ones in `marked`, which are priced by the check itself.
+    Where two points are about equally near no correction is given: which of
+    them the line was meant for would be a guess.
+    """
+    s = np.asarray(segments, float).reshape(-1, 4)
+    mark, _diag = _mark_px(image_size)
+    names = list(vps)
+    cond = {"compared_with": names, "mark_accuracy_px": round(mark, 2),
+            "limit_deg": ASTRAY_DEG, "luck": ASTRAY_LUCK, "lines": []}
+    if not names or not len(s):
+        return {"value": None, "verdict": "undetermined", "conditioning": cond,
+                "why": ("no vanishing point is settled, so there is nothing to hold a line against" if not names else
+                        "no line was left over to hold against the vanishing points")}
+    own = np.asarray(marked if marked is not None else [], float).reshape(-1, 4)
+    s = np.vstack([own, s])
+    d = s[:, 2:] - s[:, :2]
+    L = np.maximum(np.hypot(*d.T), 1e-9)
+    mid = (s[:, :2] + s[:, 2:]) / 2
+    left, keep = np.ones(len(s), bool), []
+    for i in [*range(len(own)), *(len(own) + np.argsort(-L[len(own):]))]:
+        if not left[i]:
+            continue
+        if i >= len(own):
+            keep.append(i)
+        u, r = d[i] / L[i], mid - s[i, :2]
+        left &= ~((np.abs(d @ [-u[1], u[0]]) / L < np.sin(np.radians(3)))
+                  & (np.abs(r @ [-u[1], u[0]]) < mark)
+                  & (np.abs(r @ u / L[i] - 0.5) < 0.6))
+    s, L = s[keep], L[keep]                                # one a stroke, longest first
+    move, deg = (np.array(q).reshape(len(names), -1) for q in
+                 zip(*[_move_px(s, np.asarray(vps[n], float)) for n in names]))
+    at = deg.argmin(0)
+    near = np.sort(deg, 0)
+    off = move[at, np.arange(len(s))] > mark
+    luck = np.cumsum(off) * 2 * len(names) * near[0] / 180
+    for i in np.flatnonzero(off & (near[0] <= ASTRAY_DEG) & (luck <= ASTRAY_LUCK)):
+        n = names[at[i]]
+        clear = len(names) < 2 or near[1][i] > 2 * near[0][i]
+        q = rectify(s[i], np.asarray(vps[n], float))[0] if clear else None
+        cond["lines"].append({
+            "segment": s[i].tolist(), "to": n, "angle_deg": round(float(near[0][i]), 2),
+            "move_px": round(float(move[at[i], i]), 1), "luck": round(float(luck[i]), 2),
+            "length_px": round(float(L[i]), 1),
+            "corrected": None if q is None else [round(float(x), 2) for x in q],
+            "or_to": None if clear else names[int(np.argsort(deg[:, i])[1])]})
+    n = len(cond["lines"])
+    cond.update(strokes=len(s), run_nowhere=int(off.sum()))
+    return {"value": n, "conditioning": cond, "verdict":
+            "none stands out" if not n else f"{n} line{'' if n == 1 else 's'} look{'s' if n == 1 else ''} wrong"}
 
 
 def against_vps(families, vps, *, image_size=None, focal_px=None,

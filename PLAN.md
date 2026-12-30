@@ -324,7 +324,8 @@ from what actually ran (see the `writing-methods-paragraphs` skill).
    geometry is done and verified; what is missing is the marking UI.
 9. Stages and corrections (section 9). Do the correction overlay before the
    multi-stage comparison: it is useful on its own, and it is what makes a
-   second stage worth photographing.
+   second stage worth photographing. *Both built, the comparison for two pictures
+   at a time: sections 67 and 68.*
 
 ---
 
@@ -438,6 +439,8 @@ no verdict.
 This closes the loop the app exists for: measure, emit the correction, the artist
 works on the piece, a new stage comes in, and the app says whether the thing that
 was wrong is now right.
+
+*Built for two pictures at a time, 2026-12-30: section 68.*
 
 ---
 
@@ -4743,7 +4746,8 @@ say ±41. Whether the point's height or the uprights are out is not settled.
 ### 54.7 What it gives
 
 `read` is the whole order: §53's path where its rule holds, what repeats otherwise, and why
-neither. Through the route, seconds included:
+neither. Through the route, seconds included. *(2, 5, 7 and 8 are looked at at 1280 px since
+2026-12-30, and read somewhat differently: §64.5.)*
 
 | | s | read |
 |---|---|---|
@@ -5183,7 +5187,8 @@ selfcheck itself runs in 1:52, where the committed code takes 2:18.
   arithmetic already.
 - Big photographs: Detect edges reads every pixel, so a 12-megapixel photograph takes several
   times what these test pictures do. Scaling it down first would change the answers, which
-  makes it a choice to ask about, not an optimization.
+  makes it a choice to ask about, not an optimization. *Done in §64.5: the answers at full size
+  were the worse ones.*
 - The page: nothing to gain at these sizes.
 
 **977 passed, 0 failed.**
@@ -5624,3 +5629,410 @@ On the page, launched by `run_mac.command` on 8831:
   fails.
 - **Warming the PDF export at startup.** The first PDF takes 0.4 s, later ones 0.1 s. As
   in §61.4, warming it would compete with the first Detect.
+
+## 64. "can we try to fit the lines to their full length in the image?" — each line followed to both ends of its stroke — 2026-12-29
+
+*The request, made while §65–§68 were being built:*
+
+> can we try to fit the lines to their full length in the image?
+
+LSD gives a stroke up where it thins, where it bows by a degree and where another stroke
+meets it. A found line covered about two thirds of the stroke it lay on, and `_join` only
+helps when there are two pieces to join.
+
+### 64.1 What it does
+
+`vp.grow`, after joining and before the families. Each line's own edge is followed outward
+from its middle, one px to either side, for as long as it is about half as strong as on the
+line itself (0.45). A blank longer than **join gaps** (1.5 % of the diagonal) ends it, and
+what follows a shorter blank has to outweigh it. The line is then fitted again along all it
+followed and tried again from its new ends, up to six times. With join gaps at 0 a line stays
+as it was found.
+
+Three rules it needed:
+
+- **An edge that only crosses the run does not count.** Such an edge is steepest off to one
+  side. Without this rule 5.jpg's arch carried straight lines on through it.
+- **One px to the side and no more.** Two let a line hop to the next stroke over.
+- **The pieces of one stroke are now the same line several times over**, so the longest stays.
+  A stroke's other edge runs 3–4 px off and stays too.
+
+On a trimmed picture the paper's own edge is dropped again afterwards: a piece of it too far
+in to be told for one grows along it.
+
+### 64.2 What one line may count for
+
+A family needs 0.7 picture diagonals of line. A stroke found whole is as long as ten pieces,
+so one stroke and the few short lines that happen to cross its run became a family. In `vps`
+no line counts for more than 0.08 diagonals now. True points found in 120 ruled and 120
+freehand synthetic drawings, junk families offered, and planted mistakes caught by §66 (of 56):
+
+| cap | true points | junk | caught |
+|---|---|---|---|
+| before any of this | 104 + 106 | 14 | |
+| none | 110 + 109 | 15 | 10 |
+| 0.12 | 111 + 110 | 12 | 17 |
+| 0.10 | 111 + 109 | 12 | 21 |
+| **0.08** | 109 + 111 | **5** | **24** |
+| 0.06, floor 0.5 | 115 + 111 | 6 | 20 |
+
+### 64.3 How far it gets
+
+| | as found | now |
+|---|---|---|
+| 840 strokes and tone edges planted in seven real pictures: both ends within 10 px | 31 % | 80 % |
+| … one end short | 69 % | 16 % |
+| … run on past, by 10 px (by 25 px) | 1 % (0) | 6 % (3 %) |
+| 80 synthetic drawings, both ends right, ruled / freehand | 60 / 50 % | 90 / 85 % |
+| … run on past on nothing | | 1.2 / 1.0 % |
+| … turned from the true stroke, median (90 % within) | | 0.06° (0.40°) / 0.17° (0.80°) |
+| 2.jpg: lines, and the ten longest | 494, 443 px | 345, 794 px |
+| 4.jpg: lines, and the ten longest | 248, 241 px | 208, 531 px |
+
+By eye a little overshoot is left. In 2.jpg one upright runs on across the sheet's lower edge,
+and in 4.jpg the left wall's rail runs on into the window.
+
+There are fewer lines, so Detect is quicker with it: 3.7 → 2.4 s of processor time over eight
+pictures.
+
+### 64.4 What it changed in the answers
+
+- **The type is priced by how far a line's ends must move**, and that grows with the line. The
+  numbers are larger and more honest against the same hand mark.
+- **2.jpg reads 2-point; it read 1-point.** 2-point is right: the far wall's horizontals do
+  converge, to a point 876 px left of the picture.
+- **Known points, degrees off, before → now.** fspy_untitled X 0.87 → 1.18 and Y 1.57 → 1.38;
+  shadowtest 0.40 → 0.39, 0.39 → 0.29 and 0.04 → 0.02; 4.jpg's right wall 1.82 → 2.33, its
+  left wall not offered → 1.52, its uprights 0.40 → 1.08. The hand marks that 4.jpg is held
+  against lean by 1° of pitch, and the full-length lines say it is not there, so its rows in
+  the self-check allow 1.5° now.
+- **2.jpg's evenly spaced posts are no longer offered as a pattern.** They were exactly on the
+  limit (0.60) and fall just under it (0.56). Lowering the limit would offer 14 patterns of 40
+  on drawings without one in place of 9, so it stays. 4.jpg's false ceiling pattern is gone.
+
+### 64.5 Large photographs (2026-12-30)
+
+Detect works in fixed pixels: LSD, the gaps `_join` closes, the lanes `grow` follows, the arch
+and vault finders. The test pictures are at most 1280 px long, and a phone's photograph is 4000.
+There the lines came out short again, families went missing and the type could turn
+over, before this section as after it. Six pictures, three simulated phone photographs of each
+at each size (enlarged, softened by the lens, grain, noise, JPEG), against the same picture at
+its own size:
+
+| | 2400 px, read as it is | … at 1600 | … at 1280 | 4000 px, read as it is | … at 1600 | … at 1280 |
+|---|---|---|---|---|---|---|
+| the same type, of 18 | 13 | 14 | **16** | 13 | 18 | **17** |
+| the ten longest reach, share of theirs | 0.77 | 0.92 | **0.97** | 0.61 | 0.95 | **0.98** |
+| vanishing points over 5° off | 28 % | 20 % | **7 %** | 41 % | 7 % | **4 %** |
+| seconds | 1.2 | 0.7 | **0.4** | 2.3 | 0.6 | **0.4** |
+
+So a picture is looked at at 1280 px at most (`LOOK_SIDE`), and `_blown` puts the answer in the
+picture's own pixels. Every number of the answer was compared on seven pictures: each length
+and place is larger by exactly that much, and counts, angles and shares are untouched. A picture
+of 1280 px or less is read as before, to the last bit. **Min length** counts in the pixels looked
+at, so on a 4000 px photograph 40 means 125 of its own. Worcester's vault holds in 5 of 6 such
+photographs either way, and where it holds at 4000 px, 41–45 of its ribs are found in place of
+22–27 (42 at its own size).
+
+§54's ten photographs were measured again, on copies as they came. Six are under 1280 px and
+give what they gave. 5 is a little over and still gives nothing. The other three, 1800 to
+2000 px long:
+
+| | at its own size | looked at at 1280 |
+|---|---|---|
+| 7, 3 lines marked, 2 px, 30 draws: the rule holds | 15 | **30** |
+| … the curves on it, at the median | 26 % | 36 % |
+| 2 by itself, 48 crops a few px apart: families called flat, 3D, left open | 18, 1, 105 | 23, 2, 72 |
+| 8, 3 lines marked, 30 draws: sorted, which it should not be | 0 | 1 |
+| 3 lines to a wrong point, 24 each on 2, 7 and 8: reads, firm ones | 11, 1 | 9, 2 |
+
+So the Gothic vault no longer tips between its rule and families, and the rest is about as it
+was, with one loss that shows. **2 as it comes is one of the two called 3D**: ten flat ribs, where
+§54.9 had "Flat ribs: 11". The curve of its first beam goes over from the beam's one edge to the
+other halfway, the edges lying nearer each other in the smaller picture, and the step reads as
+depth. At 1600 px none of the 48 was called 3D, but 7 held in 8 of 10 only and the lines above
+came out worse. A curve that changes edge would have to be told on its own, and is not yet.
+
+Wrong points again as in §54.8, 24 on each of its five pictures: 19 reads of 120, 4 firm, where
+it had 14 and 5.
+
+§58.4 had left this as a choice to ask about, because it changes answers. It was made here
+because the answers it changes were the worse ones, and the type is now the first thing the page
+says.
+
+### 64.6 Checks
+
+Rows on drawn strokes with known ends: one that sags and fades is found whole and keeps its
+two edges; 60 px of blank paper is not crossed; lines crossing at 8° do not carry a line on;
+join gaps 0 grows nothing; one long stroke and four that meet it are no family; a trimmed
+sheet's own edge is no line; 4.jpg's ten longest run over 500 px. Each rule taken out of a
+copy fails at least one row: the crossing rule, the cap, the growing, the slack, and the
+second dropping of the paper's edge.
+
+4.jpg three times as large reads the same type, its ten longest lines run as far on the same
+strokes (within 1 px, 0.2 measured), a hand mark is worth three times the pixels, and marks
+along a wall go in and come out in its own.
+
+### 64.7 Tried and left out
+
+Weighing an edge against the slope round about it, keeping the first round's strength, judging
+a crossing on the short average, a limit on how far a line may turn, and thresholds of 0.40
+and 0.50. None did better.
+
+### 64.8 Not done
+
+- **Hand-drawn marks are not fitted to the stroke under them.** A mark is the user's own.
+- **A line run right across the picture** is what the guides of §67 are for.
+
+## 65. "commit and go build 1-4" — step 1, one answer on opening — 2026-12-29
+
+*The requests:*
+
+> think how we can make persimmon more useful and versatile, as well as intuitive
+
+> commit and go build 1-4
+
+The first was answered with a cold walk of the page and measurements, and four steps offered:
+one answer on opening, the lines that look wrong, back to paper, a second picture. This section
+and the next three are those. Steps 1 and 2 belong together: step 1 alone would put a
+"consistent" that cannot fail at the top of every picture (§66.1).
+
+### 65.1 What the walk found
+
+- The answer Detect gives started below the window at 1440 × 900.
+- Check and Consensus overwrote each other, and Check said undetermined on 8 of the 9 test
+  pictures while Consensus said consistent.
+- 4.jpg: Consensus headlined a lens of 1202604.3 px above its own refusal of it, and Detect
+  printed 3554 px, against 1250 from the hand marks.
+- A reload lost every mark without a word.
+
+### 65.2 What it is now
+
+- **The Answer panel, top right.** The type and how far its worst line is from it, the lines
+  that look wrong, and the next thing to do, in that order. It is composed from the state alone
+  (`compose`). The cards with the numbers are under it.
+- **A picture is looked at as it opens**, and again after a trim or Straighten: Detect runs by
+  itself and the sheet is looked for. Nothing is used by that. **Use these lines** does it, as
+  **Take** did. Marking stays by hand.
+- **Check is one button.** It asks the nearest consistent perspective, holds the lines Detect
+  left out against it, and runs every check a layer calls for. After that it follows the marks.
+- **The numbers.** A lens the text refuses is no headline. Detect no longer prints a lens at
+  all. The camera of the exact points, which moves no line and so contradicted the card above
+  it, is folded unless a check stands on it.
+- **When 2-point has only one horizontal family** the refusal asks for lines that run the other
+  way. It used to call the drawing 1-point.
+- **Marks are kept** in the browser at every step, by picture. A reload goes on where it was, a
+  new window offers "Continue with 4.jpg", and a picture opened again has its marks back, with
+  **Clear all** beside them. When the browser has no room the page says so.
+- **Drop or paste** a picture on the page, or a marks file. The browser gives the bytes and not
+  the path, so the server keeps a copy in `~/Pictures/Persimmon`, named by its content: the same
+  picture dropped twice is one file with one set of marks. macOS turns an iPhone's HEIC into a
+  JPEG. The route takes only `application/octet-stream`, which another website cannot send
+  without asking first.
+- **Trimming is offered** when a sheet is found.
+- **Fit** leaves room for the bar that lies over the picture's foot, which hid the last 2 % of
+  every portrait picture, and a trim fits the picture again.
+
+### 65.3 Rules it was paid for with
+
+- **A panel must not be rebuilt without need.** Every mouse release commits, and a button
+  rebuilt between the press and the click is dead. A scripted `.click()` never shows it. The
+  panel is composed first and put up only when it says something else.
+- **An answer nobody asked for is part of the step it arrived in.** As a step of its own it
+  threw the redo away.
+- **A message must not move the page.** Long ones wrapped the bar at the top, everything slid
+  down 30 px for four seconds, and the second press of a button missed it. They float now, and
+  the spinner keeps its place.
+- **One check at a time.** The check follows every edit, and a 3-point solve can take two
+  seconds. Ten quick edits on 1.jpg, claimed as 3-point, stood in line for 15.2 s. An edit made meanwhile now asks
+  for one more check at the end, and the ten take 3.4 s.
+- **`confirm()` answers no, unseen, in a page framed from another address**, as this one is in
+  omnifig. "Replace the marks?" was a dead button there. Framed, the question is the message
+  and doing it again is the yes (`sure`).
+- **Picking "in" or "tall" before typing a number** snapped back to "mm, wide", so 12 inches
+  became 12 mm. Older than this build.
+
+### 65.4 On the page
+
+Launched by `run_mac.command` on 8831, all test pictures opened: 1, 2, 3, 4, 5.jpg and
+fspy_untitled read 2-point, shadowtest and Worcester 1-point, each within a hand mark, and
+5point is nearest 3-point and said to be not within one. Trim, take, undo to the start and
+redo; reload; a new window; a dropped picture, a dropped HEIC, a dropped marks file; light
+theme; 1024 × 768; and in a frame of another address with the attributes omnifig uses. Console
+clean.
+
+Photographs of 4000 px (§64.5): 1.jpg trimmed, 2.jpg, 4.jpg, and 5.jpg dropped as a HEIC. The
+lines lie on their strokes, the three that were timed open in 1.3–1.4 s, and 4.jpg names the
+same line as at its own size, 64 px off for 20.5.
+
+### 65.5 Not done
+
+- **A photograph whose sheet is not found has the paper's own edges judged as lines.**
+  fspy_untitled does: three of its longest uprights are the sheet's sides, and against the camera
+  read in the worst line, 73 px, is one of them. Placing the corners by hand takes them out.
+- The marks are kept by the browser only. A file is still the copy to keep.
+
+## 66. "commit and go build 1-4" — step 2, the lines that look wrong — 2026-12-29
+
+### 66.1 Why the answer could not fail
+
+`vps` puts a line in a family only when it runs to within 1.5° of the family's point. So the
+lines taken from Detect agree with their perspective by construction: "already consistent" on
+9 of 9 test pictures, and on 50 of 50 drawn rooms with one line planted 12–60 px wrong. The
+type can still fail there. A line cannot. The test of a drawing is the lines left over.
+
+### 66.2 The rule
+
+`consensus.astray` holds the lines in no family against the settled vanishing points. A
+stroke's two edges and its pieces are one line, and the longest speaks. It is named when
+
+- turning it to its nearest point moves its ends by more than a mark,
+- it is within 20° of that point: a line further off is meant to slope, and
+- luck would not bring it as near. A line drawn at random passes within b degrees of one of k
+  points 2kb times in 180, so of n lines as long that run nowhere, 2kbn/180 do. The limit is
+  0.4. Without this count a paneled wall names a dozen of its mouldings.
+
+Where two points are about equally near it is named and no correction is given. In 5-point,
+and against a reading that was refused, the answer is undetermined.
+
+### 66.3 What it catches
+
+One line turned by a known amount in seven real drawings (224 plants), and in drawn rooms:
+
+| luck limit | caught of 224 | wrong names | of them beyond two lines named anyway |
+|---|---|---|---|
+| 0.3 | 40 | 52 | 5 |
+| **0.4** | **54** | 59 | 7 |
+| 0.5 | 66 | 86 | 28 |
+| 0.6 | 79 | 103 | 44 |
+| 0.8 | 95 | 163 | 102 |
+| 1.0 | 101 | 258 | 197 |
+
+The two lines named anyway are named in the untouched pictures as well: 1.jpg's paper edge,
+which a trim takes off, and 4.jpg's floor edge, 20.5 px off and really painted so. In drawn
+rooms it catches 40 of 50 and names none wrongly, and in 10 clean rooms it names nothing.
+
+So on real drawings it finds **about one mistake in four**, and the page says that where it
+would otherwise read as an all-clear. The rest of the 224: 43 no nearer than luck allows or an
+edge of another line, 32 more than 20° from every point, 26 near enough to another family to
+be in it, 13 move less than a mark, 8 inside a family that was taken, 1 not found as a line.
+
+### 66.4 Not done
+
+Lines inside a family are priced by the check and not named here. A line that is meant to
+slope, and runs close to a point by chance, is named: the panel says so.
+
+## 67. "commit and go build 1-4" — step 3, back to paper — 2026-12-29
+
+- **Save PDF at the drawing's real size**, when that is given, with a bar of 100 mm or 4 in: a
+  printer left on "fit to page" shrinks a drawing without a word, and a ruler on the bar says
+  so. Printed at 100 % it can be laid on the drawing. With no size the page is 10 in long, as
+  it was. Over 5 m it is refused: no PDF reader has to open a longer page.
+- **The corrections are in it**, dashed, each with how far its ends move, in mm when there is a
+  size. The lines that look wrong go out in orange as drawn.
+- **The picture goes in with its own pixels.** It was squeezed to 1000 px before.
+- **Save overlay**: the same lines on a transparent PNG with the picture's own pixels, to lay
+  over it in a painting app.
+- **What is exported is what is on screen.** The boxes under the picture decide, a hidden layer
+  takes its corrections along, and with a second picture open the slider says which of the two.
+- **Guides**: a line from each vanishing point through the cursor, right across the picture,
+  where a line begun there has to run. To the points the check settled, else the families' own,
+  else the camera read in, else what Detect found. Not in 5-point, where edges are arcs.
+
+Measured on the page: 4.jpg at 300 mm wide gives a page of 300 × 434 mm; at 17 in tall one of
+12.03 × 17.0 in with a 4 in bar; 6 m is refused with its reason and no file. The overlay is the
+picture's size to the pixel at 906 × 1280, 3999 × 2731, 707 × 1000 and 33 × 4001, and a line
+lies on the pixels it was marked on. Both were looked at.
+
+Not done: a drawing larger than the printer's paper is not split over sheets.
+
+## 68. "commit and go build 1-4" — step 4, a second picture — 2026-12-30
+
+Section 9's loop, for two pictures at a time: a later photograph of the drawing, or what it
+was drawn from, laid over the first. `core/stages.py`, `/api/compare`, **Compare…** on the page.
+
+### 68.1 Lining up
+
+Both pictures at 1600 px, evened out, SIFT, each other's best match with a clear lead, MAGSAC,
+and two more rounds among the features that lie near each other under the map so far. Section
+9 has registration on clicked points; most pairs need none.
+
+| | places agreed on | share of the matches |
+|---|---|---|
+| 216 pairs of different drawings | at most 27 | at most 0.10 |
+| later photographs of one drawing, pencil ones too | 41–858 | 0.45–0.81 |
+| with another painting laid over a third of it | 84–554 | 0.19–0.65 |
+
+So 30 places and 0.2 are needed, which turns away the 0.19. The worst of 36 carried points is 1–3 px off on flat paper and
+5–9 px with a curled sheet and a 1 % lens; shadowtest, which has little to match, 13–23.
+
+**When it refuses, spots are clicked in both.** Four are enough to start the search where there
+is something to search in. A drawing against the photograph it was made from has nothing in
+common, there the clicks alone decide, and that takes 8 (section 9). The spot that fits the
+others least is told, and it is the one without which the rest agree best. The one furthest
+from the fit is often another: a bad click drags the fit. With 8 spots, 2 px of click noise and
+one spot 20 px off, that names the right one in 96 of 100, against 70.
+
+### 68.2 What became of each line
+
+`changes` reads the slope across every straight line near the marked one, in both pictures. The
+old stroke is gone when less than half of it is left. A new one has come where the second has
+an edge the first had not. Only both together are a line drawn again. It says **put right**,
+**closer**, **further off**, **drawn again and no nearer**, **no measurable change**, **a new
+line runs right and the old one still shows**, **gone**, or that it could not be followed.
+
+Eighty of the first picture's own lines, most of which nobody touched, measure what the two
+photographs disagree by. That is section 9's rule: a change is told only when it is larger, and
+above half a mark nothing is told. The disagreement was 4–9 px until a smooth shift was fitted
+to those lines, which takes out paper that bows and lenses that bend. It is 1.5 px now, 2.5 at
+most.
+
+The new stroke is looked for up to four marks to the side. With two, right lines drawn again
+three marks off were called right or gone in 37 pairs of 42; with four, in 7.
+
+### 68.3 What it gets right
+
+No two pictures in `testdata/` are photographs of one drawing, so all of this is simulated:
+strokes painted out and drawn again in seven real drawings, photographed again by a drawn
+camera with its own light, noise, curl and lens.
+
+| | cases | said |
+|---|---|---|
+| corrected | 56 | 41 right, 7 gone, 4 too faint, 2 outside, 1 beside, **1 further** |
+| corrected half way | 7 | 2 closer, 4 right, 1 beside |
+| left wrong | 28 | 20 no change, 4 too faint, 2 beside, 2 outside |
+| a new line, the old one left in | 7 | 6 beside, 1 no change |
+| right lines nobody touched | 2034 | none moved; 2.5 % not found again |
+| the same with 40 other new strokes and 6 smudges | 2736 | 0.8 % given a new place; 3.7 % a new line beside them; 4 % not found again |
+
+The one wrong "further" is among many other new strokes: its own correction is too faint
+there, and a neighbour was taken. Three other rules for the choice did not mend it, and one of
+them called half-way corrections right.
+
+### 68.4 On the page
+
+- The slider under the picture fades from one to the other, and **C** flips them. Orange is a
+  line as it was, green as it is now, dashed where it should run.
+- **Go on with this one** makes the later photograph the picture. The marks go with it, and only
+  those whose lines were drawn again are moved, which is section 9's rule. A camera read in does
+  not: it belongs to the pixels it was solved on.
+- A picture opened or dropped after another is compared with it unasked. When it is the same
+  drawing, the page offers to compare the two. It is also the way in for a phone's photograph.
+- It is a view. Nothing of it is kept or undone, and it goes when the picture under it does.
+
+Run on 8831: 4.jpg with a corrected, an unchanged and a sideways-stored copy; ref_4, which only
+clicks line up, with 16 real clicks; 1.jpg trimmed; 5.jpg, shadowtest and 5point unchanged; a
+first picture of 3039 × 4400; 4.jpg and its corrected copy both at about 4000 px, lined up on
+1376 places in 1.9 s; another drawing, a missing file and the same file, each refused;
+the real file window; and the whole in a frame. Console clean.
+
+### 68.5 Not done
+
+- **A list of stages.** Section 9 has an ordered list of them; this holds two.
+- **The other checks between stages.** Lines are followed. An arch, a figure or a pattern is not.
+- **The arcs of a 5-point picture** are laid over each other and not followed.
+- A line more than 120 px off at 1600 px is not followed, and says so.
+- **A real pair.** The first later photograph of a drawing that comes in is worth marking up as
+  test data.
+
+**1039 passed, 0 failed.**

@@ -6,7 +6,18 @@
   padding: 6px 10px; border-bottom: 1px solid var(--line);
   background: var(--panel); position: sticky; top: 0; z-index: 5;
 }
-main { height: calc(100vh - 41px); }
+/* A message floats under the header. Inside it a long one wrapped it, and the
+   page moved down under the pointer for as long as the message stood. */
+#toast {
+  position: absolute; top: calc(100% + 8px); left: 50%; transform: translateX(-50%);
+  width: max-content; max-width: min(640px, 90vw); margin: 0; padding: 6px 12px; pointer-events: none;
+  color: inherit; background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, .35);
+}
+#toast.bad { border-color: var(--bad); }
+#busy.hidden { display: inline-block !important; visibility: hidden; }      /* nor does this move anything */
+body { display: flex; flex-direction: column; }
+main { flex: 1; min-height: 0; }
 .cols { display: flex; height: 100%; align-items: stretch; }
 
 .side {
@@ -21,14 +32,15 @@ main { height: calc(100vh - 41px); }
 .stageWrap.panning #view { cursor: grabbing; }
 
 .viewbar {
-  position: absolute; left: 0; right: 0; bottom: 0; display: flex; gap: 10px;
+  position: absolute; left: 0; right: 0; bottom: 0; display: flex; flex-wrap: wrap; gap: 4px 10px;
   align-items: center; padding: 4px 10px; font-size: 11.5px;
   background: color-mix(in srgb, var(--panel) 86%, transparent);
   border-top: 1px solid var(--line); backdrop-filter: blur(3px);
 }
 .chk { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
 .chk input { margin: 0; }
-.viewbar input[type=color] { width: 20px; height: 16px; padding: 0; margin-left: -6px; }
+#fade { width: 90px; }
+.viewbar input[type=color] { flex: none; width: 20px; height: 16px; padding: 0; margin-left: -6px; }
 .plan {
   position: absolute; right: 8px; bottom: calc(100% + 6px); width: 230px; padding: 4px 6px 5px;
   font-size: 11px; background: color-mix(in srgb, var(--panel) 90%, transparent);
@@ -100,3 +112,22 @@ main { height: calc(100vh - 41px); }
 /* the straightened view: as wide as the panel, however tall it comes out */
 img.flat { width: 100%; height: auto; display: block; margin-top: 6px;
            border-radius: 3px; }
+
+/* the answer: one sentence loud, the rest of it quiet */
+#answer .head, .empty .head { font-size: 15px; font-weight: 650; margin-top: 8px; }
+#answer .head:first-child { margin-top: 0; }
+#answer .why { font-size: 12px; line-height: 1.4; margin-top: 4px; }
+#answer .row { margin-top: 7px; }
+#answer .stray { display: block; width: 100%; text-align: left; margin-top: 4px; white-space: normal; }
+#answer details { margin-top: 6px; }
+#answer summary { font-size: 11px; opacity: .7; cursor: pointer; }
+
+.empty {
+  position: absolute; inset: 0 0 28px; display: flex; flex-direction: column; gap: 8px;
+  align-items: center; justify-content: center; color: #aeb8c6; font-size: 12.5px;
+}
+.empty .head { font-size: 20px; color: #e6ebf2; margin: 0; }
+.dropping .stageWrap::after {
+  content: ""; position: absolute; inset: 8px; pointer-events: none;
+  border: 2px dashed #2ca8ff; border-radius: 8px;
+}

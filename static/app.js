@@ -78,6 +78,15 @@
     straight: null,         // the last straightened view, {id, url}
     undo: [], redo: [],     // see history, below; current state is undo's top
     cand: null,             // detected segments on offer: {segs, famOf, families}
+    look: null,             // the detection in flight; an older one's answer is dropped
+    sheet: null,            // {path, corners}: the paper found in this photograph, or none
+    load: null, opening: null,  // the picture being fetched, and its path if it is another one
+    checked: null,          // the marks the readouts are about: see marksKey()
+    checking: null,         // the check in flight
+    back: false,            // these marks were kept from last time
+    second: null,           // another picture laid over this one: see compareWith()
+    later: null,            // the picture this one is a second photograph of: see sameAs()
+    kept: true,             // the browser had room to keep them
     perspective: 'three',   // the type being CHECKED, not detected: see /api/consensus
     scale: null,            // {value, unit, along}: how big the picture really is
     ref: null,              // a camera read from a file: see cameraIn()
@@ -100,7 +109,21 @@
     clearTimeout(toast._t);
     toast._t = setTimeout(function () { t.className = 'status hidden'; }, 4200);
   }
-  function busy(on) { $('#busy').className = on ? 'spinner' : 'spinner hidden'; }
+  // confirm() answers no without asking in a page framed from another address,
+  // as this one is in omnifig. There the question is the message, and doing it
+  // again while that is still up is the yes.
+  function sure(text) {
+    if (window.parent === window) return confirm(text);
+    var t = $('#toast');
+    text += ' Do it again to go ahead.';
+    if (t.textContent === text && !t.classList.contains('hidden')) return true;
+    toast(text, true);
+    return false;
+  }
+  function busy(on) {               // counted: two requests at once end one at a time
+    busy._n = Math.max(0, (busy._n || 0) + (on ? 1 : -1));
+    $('#busy').className = busy._n ? 'spinner' : 'spinner hidden';
+  }
 
   function post(url, body) {
     busy(true);
@@ -138,10 +161,40 @@
   // states collapse, so a click that did nothing leaves no dead undo step.
   function commit() {
     var s = snapshot();
-    if (S.undo.length && S.undo[S.undo.length - 1] === s) return;
+    if (S.undo.length && S.undo[S.undo.length - 1] === s) { answer(); return; }
     S.undo.push(s);
     if (S.undo.length > HIST) S.undo.shift();
     S.redo.length = 0;
+    if (S.undo.length > 1) S.back = false;      // worked on since
+    keepMarks(); recheck(); answer();
+  }
+
+  // ------------------------------------------------------------ kept marks
+  // Every step is kept in the browser as it is made, by picture, so a reload
+  // or a closed tab loses nothing. When there is no more room the page says so
+  // and asks for a file: another picture's marks are not its to throw away.
+
+  var KEPT = 'persimmon:marks:', LAST = 'persimmon:last';
+
+  function kept(path) {
+    try { return JSON.parse(localStorage.getItem(KEPT + path)); } catch (e) { return null; }
+  }
+
+  function keepMarks() {
+    // while another picture loads, the marks on the page are not this one's
+    if (!S.image || S.opening) return;
+    var d = marksDoc();
+    try {
+      if (d.layers.length || d.trim || d.scale || d.reference) {
+        localStorage.setItem(KEPT + S.image.path, JSON.stringify(d));
+      } else localStorage.removeItem(KEPT + S.image.path);
+      localStorage.setItem(LAST, S.image.path);
+      sessionStorage.setItem(LAST, S.image.path);     // this tab's, for a reload
+      S.kept = true;
+    } catch (e) {
+      if (S.kept) toast('The browser has no room to keep these marks. Save marks to a file.', true);
+      S.kept = false;
+    }
   }
 
   function restore(s) {
@@ -172,7 +225,9 @@
     // it, which would leave a restored state showing the fit of a different
     // set of lines. Re-fit instead of trying to snapshot something asynchronous.
     S.layers.forEach(function (L) { if (L.kind === 'family') fitFamily(L); });
-    refreshLayers(); showEditor(); paint();
+    refreshLayers(); showEditor(); paint(); keepMarks(); recheck(); answer();
+    // a step from before the picture had been looked at
+    if (S.image && !S.cand && JSON.stringify(shownTrim()) === wasShown) look();
   }
 
   function undo() {
@@ -365,14 +420,25 @@
     return [ev.clientX - r.left, ev.clientY - r.top];
   }
 
+  // The picture on the canvas: this one, or while spots are clicked in both,
+  // the second as it was photographed.
+  function shown() {
+    var B = S.second, raw = B && B.picking && B.on && B.raw;
+    return raw ? { bitmap: raw, w: raw.naturalWidth, h: raw.naturalHeight }
+      : { bitmap: S.bitmap, w: S.image.w, h: S.image.h };
+  }
+
+  // the second picture, once it lies over this one
+  function laid() { return S.second && S.second.bitmap ? S.second : null; }
+
   function fitView() {
     if (!S.image) return;
-    var c = $('#view');
-    var k = Math.min(c.clientWidth / S.image.w, c.clientHeight / S.image.h) * 0.96;
+    var c = $('#view'), P = shown(), h = c.clientHeight - $('.viewbar').offsetHeight;  // which lies over its foot
+    var k = Math.min(c.clientWidth / P.w, h / P.h) * 0.96;
     if (!(k > 0)) return;   // no layout yet: k = 0 blanks the canvas for good
     S.view.k = k;
-    S.view.x = S.image.w / 2 - c.clientWidth / (2 * k);
-    S.view.y = S.image.h / 2 - c.clientHeight / (2 * k);
+    S.view.x = P.w / 2 - c.clientWidth / (2 * k);
+    S.view.y = P.h / 2 - h / (2 * k);
     paint();
   }
 
@@ -392,8 +458,17 @@
     if (!S.bitmap) return;
 
     g.imageSmoothingEnabled = S.view.k < 2;
-    var o = toScreen([0, 0]);
-    if ($('#showPicture').checked) g.drawImage(S.bitmap, o[0], o[1], S.image.w * S.view.k, S.image.h * S.view.k);
+    var o = toScreen([0, 0]), B = S.second, P = shown();
+    if ($('#showPicture').checked || (B && B.picking)) {
+      g.drawImage(P.bitmap, o[0], o[1], P.w * S.view.k, P.h * S.view.k);
+    }
+    if (B && B.picking) { drawSpots(g); return; }
+    B = laid();
+    if (B && $('#showPicture').checked) {
+      g.globalAlpha = B.fade;
+      g.drawImage(B.bitmap, o[0], o[1], P.w * S.view.k, P.h * S.view.k);
+      g.globalAlpha = 1;
+    }
 
     drawCand(g);
     drawTrim(g, W, H);
@@ -605,7 +680,38 @@
     if (showFits) drawHorizon(g, W);
     if (showFits && S.ref) drawReference(g, W);
     if (showFits && S.consensus) drawCurvi(g);
-    if (showMoves && S.consensus) drawMoves(g);
+    if (showMoves) { (B ? drawSecond : drawStrays)(g); drawMoves(g); }
+    if ($('#showGuides').checked) drawGuides(g);
+  }
+
+  // From each vanishing point through the cursor: where a line begun there has
+  // to run. To the points the check settled, or a family's own until then; to
+  // the camera read in, or the families Detect found, while nothing is marked.
+  function drawGuides(g) {
+    var r = (S.consensusBoth || {}).free || {}, per = (r.conditioning || {}).per_family || {}, to = [];
+    if (!S.at || S.perspective === 'five') return;
+    function add(color, vp, dir) { if (vp || dir) to.push([color, vp, dir]); }
+    families().forEach(function (L) {
+      var d = (r.verdict !== 'undetermined' && per[L.id]) || {}, t = d.direction_deg * Math.PI / 180;
+      if (L.hidden) return;
+      if (typeof d.direction_deg === 'number') add(L.color, null, [Math.cos(t), Math.sin(t)]);
+      else add(L.color, d.vp || L.vp);
+    });
+    if (!to.length && S.ref) ['X', 'Y', 'Z'].forEach(function (a) {
+      add(AXIS_COLOR[a], S.ref.describe.vps[a], S.ref.describe.far[a]);
+    });
+    if (!to.length && S.cand && S.cand.guess) ((S.cand.guess.conditioning || {}).take || []).forEach(function (n) {
+      var f = S.cand.families[n] || {};
+      add(COLORS[n % COLORS.length], f.vp, f.direction);
+    });
+    g.save(); g.lineWidth = 1.3; g.setLineDash([]); g.globalAlpha = 0.85;
+    to.forEach(function (q) {
+      var p = S.at, x = q[1] ? q[1][0] - p[0] : q[2][0], y = q[1] ? q[1][1] - p[1] : q[2][1];
+      var far = 4 * (g.canvas.clientWidth + g.canvas.clientHeight) / S.view.k / (Math.hypot(x, y) || 1);
+      g.strokeStyle = q[0];
+      strokeSeg(g, [p[0] - far * x, p[1] - far * y, p[0] + far * x, p[1] + far * y]);
+    });
+    g.restore();
   }
 
   // 1-based in the readout because that is how a person counts lines; 0-based
@@ -811,26 +917,74 @@
     g.restore();
   }
 
-  function drawMoves(g) {
-    // Only the lines that actually need moving. Drawing a correction for a
-    // line already inside marking accuracy covers the original in red and
-    // tells someone to redraw a line that was right. What the marks need to
-    // be consistent is red; what the reference camera asks is violet.
-    var both = S.consensusBoth || {};
-    g.save(); g.lineWidth = 2.2; g.setLineDash([9, 5]);
-    [['free', $('#colMoves').value], ['reference', REF_COLOR]].forEach(function (kv) {
+  // What has to move, and where to: one list for the screen, the PDF and the
+  // overlay. Only the lines that actually need moving. Drawing a correction for
+  // a line already inside marking accuracy covers the original in red and
+  // tells someone to redraw a line that was right. What the marks need to
+  // be consistent is red; what the reference camera asks is violet.
+  function corrections() {
+    var out = [], both = S.consensusBoth || {}, red = $('#colMoves').value;
+    var should = 'where each should run, and how far its ends move';
+    function add(path, px, color, label) {
+      var mm = pxPerMM();
+      out.push({ path: path, color: color, dash: true, label: label,
+                 by: mm ? num(px / mm, 1) + ' mm' : num(px, px < 10 ? 1 : 0) + ' px' });
+    }
+    function ends(s) { return [[s[0], s[1]], [s[2], s[3]]]; }
+    if (laid()) {                   // what is left to do in the second picture
+      listed().forEach(function (r) {
+        if (r.corrected) add(ends(r.corrected), r.now_px === null ? r.was_px : r.now_px, red, should);
+      });
+      return out;
+    }
+    [['free', red, should], ['reference', REF_COLOR, 'where the camera read in puts it']].forEach(function (kv) {
       var c = (both[kv[0]] || {}).conditioning || {};
       var per = c.per_family || {};
       var floor = c.mark_accuracy_px || MARK_PX;
-      g.strokeStyle = kv[1];
       Object.keys(per).forEach(function (id) {
         var d = per[id];
+        if ((layer(id) || {}).hidden) return;
         // a segment, or in 5-point the arc the line is moved onto
         (d.corrected || []).forEach(function (s, i) {
-          if ((d.move_px || [])[i] > floor) (Array.isArray(s[0]) ? strokePath : strokeSeg)(g, s);
+          if ((d.move_px || [])[i] > floor) add(Array.isArray(s[0]) ? s : ends(s), d.move_px[i], kv[1], kv[2]);
         });
       });
     });
+    strays().forEach(function (q) { if (q.corrected) add(ends(q.corrected), q.move_px, red, should); });
+    return out;
+  }
+
+  function drawMoves(g) {
+    g.save(); g.lineWidth = 2.2; g.setLineDash([9, 5]);
+    corrections().forEach(function (m) { g.strokeStyle = m.color; strokePath(g, m.path); });
+    g.restore();
+  }
+
+  // A line that looks wrong, as drawn, with the number the answer lists it
+  // under. It is in no layer, so it has no colour yet.
+  var STRAY_COLOR = '#ffa62b';
+
+  function cased(g, a, color) {
+    g.lineWidth = 5; g.strokeStyle = 'rgba(0,0,0,.45)'; strokeSeg(g, a);
+    g.lineWidth = 2.6; g.strokeStyle = color; strokeSeg(g, a);
+  }
+
+  function badge(g, m, n) {
+    g.save(); g.font = '600 12px system-ui'; g.textAlign = 'center';
+    g.beginPath(); g.arc(m[0], m[1], 9, 0, 6.2832); g.fillStyle = STRAY_COLOR; g.fill();
+    g.fillStyle = '#10151d'; g.fillText(n, m[0], m[1] + 4);
+    g.restore();
+  }
+
+  function numbered(g, a, n) {
+    var m = toScreen([(a[0] + a[2]) / 2, (a[1] + a[3]) / 2]), l = Math.hypot(a[2] - a[0], a[3] - a[1]) || 1;
+    cased(g, a, STRAY_COLOR);
+    badge(g, [m[0] + 18 * (a[3] - a[1]) / l, m[1] - 18 * (a[2] - a[0]) / l], n);     // beside it, not on it
+  }
+
+  function drawStrays(g) {
+    g.save();
+    strays().forEach(function (q, i) { numbered(g, q.segment, i + 1); });
     g.restore();
   }
 
@@ -892,7 +1046,8 @@
       });
     }
     var box = $('#plan'), r = S.plan, v = r && r.value;
-    box.classList.toggle('hidden', !key || !r || !$('#showPlan').checked);
+    var picking = !!S.second && S.second.picking;     // it would cover a corner to click on
+    box.classList.toggle('hidden', !key || !r || picking || !$('#showPlan').checked);
     if (box.classList.contains('hidden')) return;
     var cond = r.conditioning || {}, why = r.why || '';
     box.classList.toggle('und', !v);
@@ -1181,6 +1336,10 @@
   function onDown(ev) {
     if (!S.image) return;
     var p = canvasXY(ev), w = toWorld(p[0], p[1]);
+    if (S.second && S.second.picking) {
+      // the second press of a double-click would land in the other picture
+      startPan(ev, ev.detail > 1 || ev.button || ev.ctrlKey ? null : function () { spot(w); }); return;
+    }
     if (ev.button === 1 || ev.altKey || ev.shiftKey) { startPan(ev); return; }
     if (S.trimEdit) {
       // placing the sheet's corners takes the whole canvas: no marking, and
@@ -1249,7 +1408,7 @@
     startPan(ev);
   }
 
-  function startPan(ev) {
+  function startPan(ev, tap) {           // `tap`: what a press let go without moving is
     var p = canvasXY(ev), v0 = { x: S.view.x, y: S.view.y };
     $('.stageWrap').classList.add('panning');
     var move = function (e) {
@@ -1258,10 +1417,12 @@
       S.view.y = v0.y - (q[1] - p[1]) / S.view.k;
       paint();
     };
-    var up = function () {
+    var up = function (e) {
       window.removeEventListener('mousemove', move);
       window.removeEventListener('mouseup', up);
       $('.stageWrap').classList.remove('panning');
+      var q = canvasXY(e);
+      if (tap && Math.hypot(q[0] - p[0], q[1] - p[1]) < 4) tap();
     };
     window.addEventListener('mousemove', move);
     window.addEventListener('mouseup', up);
@@ -1271,6 +1432,7 @@
     if (!S.image) return;
     var p = canvasXY(ev), w = toWorld(p[0], p[1]);
     $('#cursor').textContent = Math.round(w[0]) + ', ' + Math.round(w[1]);
+    S.at = ev.target === $('#view') ? w : null;
     if (S.dragCorner >= 0) { S.trimDraft[S.dragCorner] = w; paint(); return; }
     if (S.dragLine) { S.dragLine.x2 = w[0]; S.dragLine.y2 = w[1]; paint(); }
     else if (S.dragPt) {
@@ -1312,6 +1474,7 @@
         S.pending.push(w); paint();
       }
     }
+    else if ($('#showGuides').checked) paint();
   }
 
   function onUp() {
@@ -1386,9 +1549,17 @@
   // S.image is not set yet, and without a size the server falls back to the
   // 9 px hand mark of a 1556 px picture and judges a 6583 px one far too
   // harshly. The marks file carries the size, so it is passed in.
+  var fitting = Promise.resolve();
+  // resolves once every vanishing point asked for has answered, and the ones
+  // those answers asked for
+  function settled() {
+    var f = fitting;
+    return f.then(function () { return f === fitting ? null : settled(); });
+  }
+
   function fitFamily(L, wh) {
     // 5-point has no point for a family of straight lines to meet at: its
-    // two vanishing points come with its camera, out of Consensus
+    // two vanishing points come with its camera, out of the check
     if (S.perspective !== 'five' && (L.refs || {}).square_of) { squareFamily(L); return; }
     if (S.perspective === 'five' || !marked(L)) {
       L.vp = null; L.vpInfo = null; refreshLayers();
@@ -1398,7 +1569,7 @@
     var size = wh || (S.image ? [S.image.w, S.image.h] : null);
     var sent = JSON.stringify([L.lines, L.curves]);
     var hz = L.on_horizon && horizonVps(L);
-    post('/api/fit_vp', { lines: L.lines, curves: L.curves, image: size, tidied: L.tidied || null,
+    var ask = post('/api/fit_vp', { lines: L.lines, curves: L.curves, image: size, tidied: L.tidied || null,
                           horizon: hz ? [hz[0].vp, hz[1].vp] : null,
                           // no second horizontal family to draw one from, so
                           // the server takes the horizon off the camera
@@ -1428,6 +1599,7 @@
       // be one of the two that span that plane -- so the drawn ones are stale
       S.layers.forEach(rebuild);
     });
+    fitting = Promise.all([fitting, ask.catch(function () {})]);
   }
 
   // The fourth vanishing point: square to another horizontal, which the
@@ -1533,8 +1705,24 @@
   // with it, because a family of short segments cannot locate a distant
   // vanishing point -- that is bug 9, and it was believed once already.
 
-  function runDetect() {
+  // Once a picture is on screen it is looked at without being asked: opened,
+  // trimmed or straightened. Nothing is adopted by that. It is what Detect
+  // edges offers, sooner, and the sheet of paper if the photograph has one.
+  function look() {
+    if (!S.image || S.trimEdit) return;
+    runDetect(true);
+    var path = S.image.path;
+    if (S.trim || (S.sheet && S.sheet.path === path)) return;
+    S.sheet = { path: path, corners: null };
+    post('/api/findsheet', { image: path }).then(function (d) {
+      if (S.sheet.path === path) { S.sheet.corners = d.corners || null; answer(); }
+    });
+  }
+
+  function runDetect(quiet) {
     if (!S.image) { toast('open a picture first', true); return; }
+    var mine = S.look = {}, on = JSON.stringify([S.image.path, S.trim && S.trim.corners]);
+    answer();
     // 0 is a setting here (merge nothing, join nothing), so only a blank
     // field falls back to the default
     function setting(q) {
@@ -1553,12 +1741,15 @@
         return c[0].concat(c[c.length - 1]);
       })) : null
     }).then(function (r) {
-      if (r.error) { toast(r.error, true); return; }
+      // looked again since, or the picture under it is another one
+      if (S.look !== mine || JSON.stringify([S.image.path, S.trim && S.trim.corners]) !== on) return;
+      S.look = null;
+      if (r.error) { toast(r.error, true); answer(); return; }
       S.cand = null;
       if (!r.segments || !r.segments.length) {
-        if ((r.arches || []).length) S.cand = { segs: [], famOf: [], families: [], guess: null, patterns: [], arches: r.arches };
-        toast(r.note || 'no straight edges found', true);
-        refreshLayers(); paint(); return;
+        S.cand = { segs: [], famOf: [], families: [], guess: null, patterns: [], arches: r.arches || [] };
+        if (!quiet) toast(r.note || 'no straight edges found', true);
+        refreshLayers(); paint(); answer(); return;
       }
       // Which family each segment fell into. The ungrouped rest stay grey and
       // stay clickable -- a line RANSAC did not group is often exactly the one
@@ -1573,13 +1764,20 @@
           var k = fam[q.join(',')]; return k === undefined ? -1 : k;
         }),
         families: r.families || [], guess: r.guess || null,
-        patterns: r.patterns || [], arches: r.arches || [], ribs: r.ribs || null
+        patterns: r.patterns || [], arches: r.arches || [], ribs: r.ribs || null,
+        astray: r.astray || null
       };
-      $('#showCand').checked = true;
+      if (S.second) refollow(); else $('#showCand').checked = true;
+      if (strays().length) $('#showMoves').checked = true;
       var nf = (r.families || []).length;
-      toast(r.segments.length + ' segments, ' + nf + ' famil' + (nf === 1 ? 'y' : 'ies') +
+      if (!quiet) toast(r.segments.length + ' segments, ' + nf + ' famil' + (nf === 1 ? 'y' : 'ies') +
             (r.merged_from > nf ? ' (' + r.merged_from + ' before merging)' : ''));
-      refreshLayers(); paint(); commit();
+      refreshLayers(); paint();
+      // Asked for, it is a step. Unasked it is part of the step it arrived in:
+      // a late answer that made one of its own would throw the redo away.
+      if (!quiet) commit();
+      else { if (S.undo.length) S.undo[S.undo.length - 1] = snapshot(); answer(); }
+      if (consensusReady()) runCheck(true);      // the lines it left out are part of the check
     });
   }
 
@@ -1963,63 +2161,33 @@
       addLine(L, S.cand.segs[i]);
       S.cand.segs.splice(i, 1); S.cand.famOf.splice(i, 1);
     }
-    L.fam = String(fi);
+    L.fam = String(fi); L.picked = true;
     refreshLayers(); showEditor(); paint(); commit();
   }
 
   var PLACE = { upright: 'uprights', wall: 'wall', floor: 'floor', ceiling: 'ceiling',
                 off: 'off the horizon' };
 
-  function guessCard(host, g) {
-    var c = g.conditioning || {}, box = el('div', { className: 'guess' });
-    if (!g.value) {
-      box.append(el('div', { className: 'why', textContent: 'No guess at the type: ' + g.why }));
-      host.append(box);
-      return;
-    }
-    var row = el('div', { className: 'row' }), b = el('button', {
-      className: 'small', textContent: 'Take',
-      title: 'Set the type to this and put the longest lines of these families into layers.'
-    });
-    b.onclick = takeGuess;
-    row.append(b, el('span', { textContent: 'Looks ' + g.verdict }));
-    box.append(row);
-    var cost = [['one', '1-point'], ['two', '2-point'], ['three', '3-point']]
-      .filter(function (m) { return c.costs[m[0]] !== null; })
-      .map(function (m) { return m[1] + ' ' + num(c.costs[m[0]], 1); }).join(', ');
-    box.append(el('div', {
-      className: 'why' + (c.within_a_mark ? '' : ' warn'),
-      textContent: 'The worst line moves ' + cost + ' px; a mark is worth ' + num(c.mark_accuracy_px, 1) +
-        (c.within_a_mark ? '.' : ', and no type comes within that, so this is only the nearest.')
-    }));
-    var tip = c.tilt_deg === undefined ? null : Math.abs(c.tilt_deg);
-    box.append(el('div', {
-      className: 'why',
-      textContent: (c.focal_px ? 'Lens ' + num(c.focal_px, 0) + ' px, with the center of vision ' + c.pp_assumed + '. '
-                               : 'No lens measured. ') +
-        (c.roll_deg === undefined ? '' : 'Rolled ' + num(Math.abs(c.roll_deg), 1) + '\u00b0' +
-         (tip === null ? '.' : ', tipped ' + num(tip, 1) + '\u00b0 ' + (c.tilt_deg < 0 ? 'down' : 'up') + '.'))
-    }));
-    host.append(box);
-  }
-
   // The longest lines say what the rest would, and every family fit is a request.
   var GUESS_LINES = 24;
+
+  function longest(n) {
+    function len(i) { var q = S.cand.segs[i]; return Math.hypot(q[2] - q[0], q[3] - q[1]); }
+    var mine = [];
+    S.cand.famOf.forEach(function (k, i) { if (k === +n) mine.push(i); });
+    return mine.sort(function (a, b) { return len(b) - len(a); }).slice(0, GUESS_LINES);
+  }
 
   function takeGuess() {
     var c = S.cand.guess.conditioning, gone = [];
     setPerspective(S.cand.guess.value);
+    S.cand.taken = true;
     c.take.forEach(function (n) {
-      var mine = [], len = function (i) {
-        var q = S.cand.segs[i]; return Math.hypot(q[2] - q[0], q[3] - q[1]);
-      };
-      S.cand.famOf.forEach(function (k, i) { if (k === +n) mine.push(i); });
+      var mine = longest(n);
       if (!mine.length) return;                // hidden as a pattern
       var L = newLayer('family');
-      L.vertical = n === c.vertical; L.fam = n;
+      L.vertical = n === c.vertical; L.fam = n; L.picked = true;
       if (PLACE[c.place[n]]) L.name = PLACE[c.place[n]] + (L.vertical ? '' : ' ' + n);
-      mine.sort(function (a, b) { return len(b) - len(a); });
-      mine = mine.slice(0, GUESS_LINES);
       L.lines = mine.map(function (i) { return S.cand.segs[i].slice(); });
       gone = gone.concat(mine);
       fitFamily(L);
@@ -2027,7 +2195,6 @@
     gone.sort(function (a, b) { return b - a; }).forEach(function (i) {
       S.cand.segs.splice(i, 1); S.cand.famOf.splice(i, 1);
     });
-    S.cand.guess = null;
     refreshLayers(); paint(); commit();
   }
 
@@ -2202,10 +2369,7 @@
     var L = selected();
     var offered = 0;
     var place = {};
-    if (S.cand.guess) {
-      guessCard(host, S.cand.guess);
-      place = (S.cand.guess.conditioning || {}).place || {};
-    }
+    if (S.cand.guess) place = (S.cand.guess.conditioning || {}).place || {};
     (S.cand.patterns || []).forEach(function (p) { patternRow(host, p); });
     if (S.cand.ribs) ribCard(host, S.cand.ribs);
     (S.cand.arches || []).forEach(function (a) { archRow(host, a); });
@@ -2249,9 +2413,224 @@
           ' fell into no family (grey) -- click any one to take it'
       }));
     }
-    if (!offered && !ungrouped) {
+    if (!offered && !ungrouped && S.cand.families.length) {
       host.append(el('div', { className: 'hint', textContent: 'every detected segment has been taken' }));
     }
+  }
+
+  // ------------------------------------------------------------- the answer
+  //
+  // What the picture is in, how far its lines are from that, which ones look
+  // wrong and what to do next: in that order, and from the state alone. The
+  // cards under it hold the numbers these sentences are made of.
+
+  var MODE = { one: '1-point', two: '2-point', three: '3-point', five: '5-point' };
+
+  // The lines that look wrong: held against the marks once they are checked,
+  // against the families Detect found until then.
+  function reading() {
+    var b = S.consensusBoth;
+    return b && (b.free && b.free.verdict ? b.free : b.reference);
+  }
+  function stray() { return (S.consensusBoth || {}).astray || (S.cand || {}).astray || null; }
+  function strays() { return ((stray() || {}).conditioning || {}).lines || []; }
+
+  function clearAll() {
+    S.layers = []; S.sel = null; S.pending = []; S.back = false;
+    if (S.cand) S.cand.taken = false;
+    clearReadouts(); refreshLayers(); showEditor(); paint(); commit();
+    look();                         // what was taken is on offer again
+  }
+
+  // Close enough to see the line, with the picture around it still there.
+  function goTo(q) {
+    var c = $('#view'), k = S.view.k = Math.max(0.05, Math.min(3,
+      0.4 * Math.min(c.clientWidth, c.clientHeight) / Math.max(1, Math.hypot(q[2] - q[0], q[3] - q[1]))));
+    S.view.x = (q[0] + q[2] - c.clientWidth / k) / 2;
+    S.view.y = (q[1] + q[3] - c.clientHeight / k) / 2;
+    paint();
+  }
+
+  // the checks' own sentences, which start small and do not always end
+  function sentence(t) {
+    t = String(t || 'no reason given');
+    return t.charAt(0).toUpperCase() + t.slice(1) + (/[.!?]$/.test(t) ? '' : '.');
+  }
+
+  // Drawn again only when it has something new to say. Every mouse release goes
+  // through commit(), and a panel rebuilt by the release has lost the button
+  // that was pressed before its click arrives.
+  function answer() {
+    var now = el('div'), at = $('#answer');
+    compose(now);
+    if (now.innerHTML === answer.said) return;
+    answer.said = now.innerHTML;
+    at.textContent = '';
+    while (now.firstChild) at.append(now.firstChild);
+  }
+
+  function compose(host) {
+    $('#empty').classList.toggle('hidden', !!(S.image || S.opening));
+    $('#btnClearAll').classList.toggle('hidden', !S.layers.length);
+    var mm = pxPerMM();
+    function len(v) {
+      return num(v, v < 10 ? 1 : 0) + ' px' + (mm ? ' (' + num(v / mm, 1) + ' mm)' : '');
+    }
+    function say(cls, text) { host.append(el('div', { className: cls, textContent: text })); }
+    function act() {
+      var row = el('div', { className: 'row wrap' });
+      [].forEach.call(arguments, function (a, i) {
+        var b = el('button', { className: 'small' + (i ? ' ghost' : ''), textContent: a[0], title: a[2] || '' });
+        b.onclick = a[1]; row.append(b);
+      });
+      host.append(row);
+    }
+
+    if (!S.image) {
+      say('why', S.opening ? 'Opening ' + S.opening.split('/').pop() + '\u2026'
+        : 'Which perspective the picture is in, how far its lines are from it and which ones look wrong appear here.');
+      return;
+    }
+    if (S.trimEdit) {
+      say('head', 'Place the sheet');
+      say('why', 'Drag the four corners onto the corners of the paper, then Apply.');
+      act(['Apply', $('#btnTrimApply').onclick], ['Cancel', $('#btnTrimCancel').onclick]);
+      return;
+    }
+    if (S.second) { composeSecond(host, say, act, len); return; }
+    if (S.later) {
+      say('head', 'The same drawing as ' + S.later.split('/').pop());
+      say('why', 'If this is a later photograph, the two can be compared: which lines were moved, and whether they came out right.');
+      act(['Compare the two', function () {
+        var second = S.image.path;
+        openFresh(S.later);
+        if (S.opening) compareWith(second);          // else its marks were not to be discarded
+      }, 'Goes back to ' + S.later.split('/').pop() + ' and its marks, and lays this one over it.'],
+          ['Leave it', function () { S.later = null; answer(); }]);
+    }
+    if (S.sheet && S.sheet.path === S.image.path && S.sheet.corners && !S.sheet.no && !S.trim) {
+      say('head', 'This is a photograph of a sheet');
+      say('why', 'Trim it to the paper first. The angle it was photographed from moves every vanishing point.');
+      act(['Trim to the sheet', findSheet, 'Places the four corners it found, for you to look at before they are used.'],
+          ['Leave it', function () { S.sheet.no = true; answer(); }]);
+    }
+
+    var F = families().filter(marked), both = S.consensusBoth, g = S.cand && S.cand.guess,
+        c = (g && g.conditioning) || {};
+    var place = c.place || {};
+    function toward(id) {
+      if (layer(id)) return layer(id).name;
+      return place[id] === 'upright' ? 'the uprights'
+        : place[id] && place[id] !== 'off' ? 'the ' + place[id] + ' lines' : 'family ' + id;
+    }
+    function wrong() {
+      var a = stray(), L = strays();
+      if (!a) return;
+      if (a.verdict === 'undetermined') { say('why', 'Lines that look wrong: undetermined. ' + sentence(a.why)); return; }
+      if (!L.length) {
+        say('why', 'No other line stands out as wrong. This is no all-clear: in tests on real drawings it caught about one mistake in four.');
+        return;
+      }
+      say('head', L.length + (L.length === 1 ? ' line looks wrong' : ' lines look wrong'));
+      L.forEach(function (q, i) {
+        var b = el('button', {
+          className: 'small ghost stray', title: 'Show this line',
+          textContent: (i + 1) + '. ' + len(q.move_px) + ' off ' + (q.corrected ? toward(q.to)
+            : toward(q.to) + ' and about as near ' + toward(q.or_to) + ', so where it belongs cannot be said')
+        });
+        b.onclick = function () { $('#showMoves').checked = true; goTo(strays()[i].segment); };
+        host.append(b);
+      });
+      say('why', 'Orange is the line as drawn, dashed is where it would run, turned about its middle. One that is meant to slope there is no mistake.');
+    }
+    function other(have) {          // the family a type needs and nobody has marked
+      if (have < 2) say('why', '2-point has two horizontal vanishing points and ' + (g && !S.checked ? 'only one was found' : 'only one is marked') +
+        '. Lines that run the other way would settle it, and measure the lens.');
+    }
+    function flat(L) { return !L.vertical; }
+    function offIn(d) {            // lines a reading would move by more than a mark
+      return Object.keys(d.per_family || {}).reduce(function (n, id) {
+        return n + (d.per_family[id].move_px || []).filter(function (m) { return m > (d.mark_accuracy_px || MARK_PX); }).length;
+      }, 0);
+    }
+
+    if (S.back) {
+      say('why', 'Your marks from last time are back.');
+      act(['Clear all', clearAll, 'Take every mark off this picture. Undo brings them back.']);
+    }
+    var r = reading();
+    if (r) {
+      var d = r.conditioning || {}, floor = d.mark_accuracy_px || MARK_PX, off = offIn(d);
+      var type = r === both.reference ? 'The camera read in' : MODE[d.mode] || 'This perspective';
+      if (r.verdict === 'undetermined') { say('head', 'Undetermined'); say('why', sentence(r.why)); }
+      else {
+        say('head', type + (off ? ', with ' + off + ' line' + (off === 1 ? '' : 's') + ' off' : ' holds'));
+        say('why', off ? 'The worst has to move ' + len(d.worst_move_px) + ', where a hand mark is worth ' + len(floor) + '. Dashed lines show where each should run.'
+                       : 'The worst line is ' + len(d.worst_move_px) + ' off, and a hand mark is worth ' + len(floor) + '.');
+        var picked = F.filter(function (L) { return L.picked; });
+        if (picked.length && !off) say('why', 'Detect picked ' + (picked.length === F.length ? 'these lines' : picked.map(function (L) { return L.name; }).join(', ')) +
+          ' because they meet, so that much was sure to agree. The lines it left out are the test.');
+        if (d.mode === 'two') other(F.filter(flat).length);
+        var e = r !== both.reference && (both.reference || {}).conditioning;
+        if (e && e.per_family) say('why', 'Against the camera read in, ' + (offIn(e)
+          ? offIn(e) + ' line' + (offIn(e) === 1 ? ' is' : 's are') + ' off, the worst by ' + len(e.worst_move_px)
+          : 'every line is within a hand mark') + '.');
+      }
+      if (r.verdict !== 'undetermined') wrong();
+      if (corrections().length) {
+        say('why', mm ? 'To correct it on paper, print the PDF at 100 % and lay the drawing on it.'
+          : 'To correct it on paper, give the real size first and the PDF comes out at that size.');
+        act(['Save PDF', $('#btnPdf').onclick, $('#btnPdf').title], ['Save overlay', $('#btnOverlay').onclick, $('#btnOverlay').title]);
+        say('why', 'Once it is corrected, photograph it again and compare the two.');
+        act(['Compare\u2026', $('#btnCompare').onclick, $('#btnCompare').title]);
+      }
+      if (S.results && S.results.total) {
+        say('why', S.results.total + ' other check' + (S.results.total === 1 ? '' : 's') + ' under Readouts' +
+          (S.results.undetermined ? ', ' + S.results.undetermined + ' undetermined' : '') + '.');
+      }
+      if (!S.checking && S.checked !== marksKey()) {
+        say('why warn', 'The marks have changed since.');
+        act(['Check again', runCheck]);
+      }
+      return;
+    }
+
+    var begun = families().filter(function (L) { return !marked(L); })[0], read = g && g.value;
+    function mark() { $('#newKind').value = 'family'; $('#btnAdd').click(); }
+    if (S.layers.length && (F.length || !read)) {
+      say('head', F.length ? F.length + (F.length === 1 ? ' family of lines marked' : ' families of lines marked') : 'No family of lines marked yet');
+      if (!consensusReady()) {
+        say('why', begun ? 'Draw at least two lines of ' + begun.name + ', along edges that are parallel in the scene.'
+          : 'Two are needed to tell the perspective: each along edges that are parallel in the scene, and each running its own way.');
+        if (F.length && !begun) act(['Mark another family', mark]);
+      }
+      if (S.checked) say('why', 'What could be checked is under Readouts.');
+      if (consensusReady() || (!S.checked && S.layers.some(function (L) { return L.kind !== 'family'; }))) act(['Check', runCheck]);
+    }
+    if (S.look) { say('why', 'Looking for its lines\u2026'); return; }
+    if (!S.cand || S.cand.taken || F.length || (begun && !read)) return;
+    if (!read) {
+      say('head', 'No perspective found');
+      say('why', (g ? sentence(g.why) : 'There are no straight edges to read.') + ' Mark two families of lines by hand, each along edges that are parallel in the scene.');
+      act(['Mark a family', mark]);
+      return;
+    }
+    say('head', 'Looks ' + g.verdict);
+    say('why' + (c.within_a_mark ? '' : ' warn'), c.within_a_mark
+      ? 'The lines it is made of miss it by ' + len(c.costs[g.value]) + ' at most, and a hand mark is worth ' + len(c.mark_accuracy_px) + '.'
+      : 'It is only the nearest type: a line still has to move ' + len(c.costs[g.value]) + ', and a hand mark is worth ' + len(c.mark_accuracy_px) + '.');
+    if (g.value === 'two') other(c.horizontals.length);
+    wrong();
+    act(['Use these lines', takeGuess, 'Set the type to ' + g.verdict + ', put the longest lines of these families into layers and check them.']);
+    var how = el('details');
+    how.append(el('summary', { textContent: 'how this was read' }), el('div', { className: 'why',
+      textContent: 'The worst line would move ' + ['one', 'two', 'three'].filter(function (m) { return c.costs[m] !== null; })
+        .map(function (m) { return len(c.costs[m]) + ' in ' + MODE[m]; }).join(', ') + '. The simplest type within a mark is taken' +
+        (g.value !== 'one' && c.costs.one !== null && c.costs.one <= c.mark_accuracy_px
+          ? ', and 1-point was passed over because its one vanishing point would be outside the picture.' : '.') +
+        (c.roll_deg === undefined ? '' : ' With the center of vision ' + c.pp_assumed + ', the camera is rolled ' + num(Math.abs(c.roll_deg), 1) + '\u00b0' +
+          (c.tilt_deg === undefined ? '' : ' and tipped ' + num(Math.abs(c.tilt_deg), 1) + '\u00b0 ' + (c.tilt_deg < 0 ? 'down' : 'up')) + '.') }));
+    host.append(how);
   }
 
   // ------------------------------------------------------- the picture's real size
@@ -2276,18 +2655,16 @@
       : null;
     if ($('#sizeValue')) {
       $('#sizeValue').value = S.scale ? S.scale.value : '';
-      $('#sizeUnit').value = S.scale ? S.scale.unit : 'mm';
-      $('#sizeAlong').value = S.scale ? S.scale.along : 'width';
+      if (S.scale) {                // with no number yet, the unit just picked stays picked
+        $('#sizeUnit').value = S.scale.unit;
+        $('#sizeAlong').value = S.scale.along;
+      }
     }
     sizeState();
     // The numbers on screen are in the old units, so they are the wrong
     // numbers now. Same reasoning as setPerspective: re-ask, do not re-label.
     if (was !== JSON.stringify(S.scale)) {
-      if (S.consensus) {
-        S.consensus = null; S.consensusBoth = null;
-        $('#results').textContent = '';
-        $('#resultsHint').classList.remove('hidden');
-      }
+      clearReadouts();
       paint();                  // the top view is drawn to it
     }
   }
@@ -2333,8 +2710,8 @@
          'length to measure: f enters no vanishing point here.',
     five: 'Curvilinear: every straight edge drawn as an arc, as 5-point is drawn ' +
           'with a compass, and checked as the stereographic projection that is. ' +
-          'Mark each line by three points or more. Only Consensus answers here; ' +
-          'the other checks are built on straight lines.'
+          'Mark each line by three points or more. The checks other layers ask ' +
+          'for are built on straight lines and do not answer here.'
   };
 
   function setPerspective(mode) {
@@ -2353,15 +2730,11 @@
         if (L.kind === 'family' && (was === 'five' || S.perspective === 'five')) fitFamily(L);
       });
     }
-    if (was !== S.perspective && S.consensus) {
-      S.consensus = null; S.consensusBoth = null;
-      $('#results').textContent = '';
-      $('#resultsHint').classList.remove('hidden');
-      paint();
-    }
+    if (was !== S.perspective && S.checked) { clearReadouts(); paint(); }
     var sel = $('#perspective');
     if (!sel) return;
     sel.value = S.perspective;
+    $('#showGuides').disabled = S.perspective === 'five';
     faceList();
     // the select keeps its own title -- what declaring a type means at all;
     // what each type asks of the drawing hangs on the option
@@ -2460,11 +2833,74 @@
     return doc;
   }
 
-  function runCheck() {
+  // What the checks are asked about, less what answers late: a vanishing point
+  // arriving after its lines were placed is no change to the marks.
+  function marksKey() {
+    if (!S.image) return null;
+    var d = buildDoc();
+    d.vps = d.vp_ranges = d.horizon_vps = null;
+    Object.keys(d.features).forEach(function (k) { d.features[k].row_vp = d.features[k].slope_vp = null; });
+    return JSON.stringify([S.image.path, d, S.ref && S.ref.camera]);
+  }
+
+  function clearReadouts() {
+    S.results = null; S.consensus = null; S.consensusBoth = null; S.checked = null;
+    $('#results').textContent = '';
+    $('#resultsHint').classList.remove('hidden');
+  }
+
+  // Everything the marks can be asked, at once: the nearest consistent
+  // perspective, the lines Detect left out held against it, and each check a
+  // layer calls for. It waits for the vanishing points still being fitted.
+  function runCheck(unasked) {
     if (!S.image) { toast('open a picture first', true); return; }
-    post('/api/check', { doc: buildDoc() }).then(function (r) {
-      S.results = r; showResults();
-    });
+    var mine = S.checking = {}, key;
+    settled().then(function () {
+      key = marksKey();
+      var asks = [post('/api/check', { doc: buildDoc() })];
+      if (consensusReady()) {
+        var b = familyBody(families().filter(marked));
+        b.scale = S.scale; b.reference = S.ref ? S.ref.camera : null;
+        b.found = S.cand && S.cand.segs.filter(function (_q, i) { return S.cand.famOf[i] < 0; });
+        asks.push(post('/api/consensus', b));
+      }
+      return Promise.all(asks).then(function (r) {
+        if (S.checking !== mine || marksKey() !== key) return;       // marked on since
+        r.forEach(function (q) { if (q.error) toast(q.error, true); });
+        var first = !S.checked;
+        clearReadouts();
+        S.checked = key;
+        S.results = r[0].error ? null : r[0];
+        if (r[1] && !r[1].error) {
+          S.consensusBoth = r[1];
+          S.consensus = r[1].free && r[1].free.verdict ? r[1].free : (r[1].reference || r[1]);
+        }
+        showReadouts();
+        // Ticked when there comes to be something on it and unticked when there
+        // is nothing left. In between it stays as it was put.
+        var any = !!(overFloor((S.consensusBoth || {}).free) ||
+                     overFloor((S.consensusBoth || {}).reference) || strays().length);
+        if (first || unasked !== true || any !== runCheck.any) $('#showMoves').checked = any;
+        runCheck.any = any;
+        refollow();
+        paint();
+      });
+    }).catch(function (e) { toast(String(e.message || e), true); })
+      .finally(function () {
+        if (S.checking !== mine) return;
+        S.checking = null;
+        if (key && marksKey() !== key) recheck();
+        answer();
+      });
+  }
+
+  // The answer follows the marks: a check costs about 10 ms, so nobody has to
+  // ask for it a second time. Not while another picture is on its way in, when
+  // the marks are already its and the size is still the last one's.
+  function recheck() {
+    // One at a time, and once more for what was marked meanwhile: a 3-point solve
+    // can take two seconds, and ten quick edits stood in line for fifteen.
+    if (!S.checking && !S.opening && (S.checked || consensusReady()) && S.checked !== marksKey()) runCheck(true);
   }
 
   // A family needs two lines to say where its lines run. Two families give a
@@ -2495,7 +2931,7 @@
     if (!S.image) { toast('open a picture first', true); return; }
     b.textContent = '';
     var f = families().filter(function (L) { return marked(L) && !(L.refs || {}).square_of; });
-    if (f.length < 2) { toast('two line families at least: mark them, or take the guess under Detect edges', true); return; }
+    if (f.length < 2) { toast('two line families at least: mark them, or press Use these lines', true); return; }
     var body = familyBody(f), face = $('#uprightFace').value;
     if (S.perspective === 'one' && face) body.roles[face] = 'depth';
     body.image = S.image.path; body.trim = S.trim;
@@ -2516,26 +2952,6 @@
     f.forEach(function (L) { sel.append(el('option', { value: L.id, textContent: 'depth: ' + L.name })); });
     sel.value = was;
     if (sel.selectedIndex < 0) sel.value = '';
-  }
-
-  function runConsensus() {
-    var f = families().filter(marked);
-    if (!consensusReady()) {
-      toast(S.ref ? 'one line family at least, to put against the camera'
-                  : 'two line families at least', true);
-      return;
-    }
-    var b = familyBody(f);
-    b.scale = S.scale; b.reference = S.ref ? S.ref.camera : null;
-    post('/api/consensus', b).then(function (r) {
-      if (r.error) { toast(r.error, true); return; }
-      S.consensus = r.free && r.free.verdict ? r.free : (r.reference || r);
-      S.consensusBoth = r;
-      showConsensus(r);
-      // tick the overlay only if there is anything on it
-      $('#showMoves').checked = overFloor(r.free) || overFloor(r.reference);
-      paint();
-    });
   }
 
   // ------------------------------------------------------------ the camera
@@ -2592,15 +3008,14 @@
                   names: had ? S.ref.names
                              : [r.camera.source && r.camera.source.camera]
                                  .concat(r.others).filter(Boolean) };
-        S.refNote = null; S.consensus = null; S.consensusBoth = null;
+        S.refNote = null; clearReadouts();
         camState(); paint(); commit();
-        if (consensusReady()) runConsensus();
-        else toast('camera read: ' + num(r.camera.f, 0) + ' px');
+        if (!consensusReady()) toast('camera read: ' + num(r.camera.f, 0) + ' px');
       });
   }
 
   function cameraClear() {
-    S.ref = null; S.refNote = null; S.consensus = null; S.consensusBoth = null;
+    S.ref = null; S.refNote = null; clearReadouts();
     camState(); paint(); commit();
   }
 
@@ -2656,7 +3071,7 @@
       sw.style.boxShadow = 'inset 0 0 0 1.5px ' + L.color;
       sw.onclick = function (e) {
         e.stopPropagation();
-        L.hidden = !L.hidden;
+        L.hidden = !L.hidden; refollow();
         if (L.hidden && L.id === S.sel) select(L.id);   // nothing drawn, nothing to mark on
         else { refreshLayers(); paint(); }
       };
@@ -3518,7 +3933,7 @@
     return d;
   }
 
-  function roCard(title, r) {
+  function roCard(title, r, lens) {
     var d = el('div', { className: 'ro' + (r.verdict === 'undetermined' ? ' undet' : '') });
     d.append(el('h4', { textContent: title }));
     d.append(verdictChip(r.verdict));
@@ -3535,7 +3950,7 @@
         }).join('\n');
         d.append(el('div', { className: 'cond', textContent: txt }));
       } else {
-        d.append(el('div', { className: 'val', textContent: num(v, 3) }));
+        d.append(el('div', { className: 'val', textContent: lens ? 'lens ' + num(v, 0) + ' px' : num(v, 3) }));
       }
     }
     var cb = condBlock(r.conditioning);
@@ -3543,12 +3958,28 @@
     return d;
   }
 
-  function showResults() {
+  function showReadouts() {
     var host = $('#results');
     host.textContent = '';
-    var r = S.results;
     $('#resultsHint').classList.add('hidden');
-    if (r.camera) host.append(roCard('camera', r.camera));
+    if (S.consensusBoth) showConsensus(host, S.consensusBoth);
+    if (S.results) showResults(host, S.results);
+  }
+
+  function showResults(host, r) {
+    if (r.camera) {
+      var name = 'the camera the points give exactly as marked', cam = roCard(name, r.camera);
+      // The card above has moved each line by less than a mark, this one moves
+      // none, and side by side "consistent" and "undetermined" read as a
+      // quarrel. Only the checks below stand on this one, so without any it
+      // is folded, with its verdict left showing.
+      if (S.consensusBoth && !r.total) {
+        var fold = el('details', { className: 'ro' });
+        fold.append(el('summary', { textContent: name + ': ' + r.camera.verdict }), cam);
+        cam = fold;
+      }
+      host.append(cam);
+    }
     Object.keys(r.results || {}).forEach(function (id) {
       var one = r.results[id];
       var card = roCard(one.name + '  (' + one.kind + ')', one);
@@ -3579,10 +4010,7 @@
     }
   }
 
-  function showConsensus(r) {
-    var host = $('#results');
-    host.textContent = '';
-    $('#resultsHint').classList.add('hidden');
+  function showConsensus(host, r) {
     ['free', 'level', 'reference'].forEach(function (key) {
       if (!r[key]) return;
       var pc = (r[key].conditioning || {}).perspective;
@@ -3591,7 +4019,7 @@
         : key === 'level' ? 'forced level'
         : 'against the reference camera' +
           (S.ref && S.ref.camera.source ? '  (' + (S.ref.camera.source.file || 'file') + ')' : '');
-      var card = roCard(title, r[key]);
+      var card = roCard(title, r[key], true);
       var c = r[key].conditioning || {};
       // Exact by construction is not consistent: when the marks number no more
       // than the camera's unknowns any camera fits them, and the card says
@@ -3785,10 +4213,10 @@
       S.trimEdit = true;
       S.trimDraft = (d.corners || d.suggest).map(function (c) { return c.slice(); });
       S.found = d;
-      $('#trimFound').textContent = d.note || '';
+      $('#trimFound').textContent = d.note ? sentence(d.note) : '';
       $('#trimFound').className = 'why' + (d.corners ? '' : ' warn');
       if (d.edge_strength) {
-        $('#trimFound').textContent += '  Sides measure ' +
+        $('#trimFound').textContent += ' Sides measure ' +
           d.edge_strength.map(function (v) { return v === null ? 'off-picture' : v + 'x'; })
             .join(', ') + ' the picture\u2019s own texture.';
       }
@@ -3846,8 +4274,8 @@
   // Every mark coordinate, in one flat list and back again. Listed by field
   // rather than walked generically: `span` and `unit` are two-number arrays
   // too, and a generic walker would happily "move" them.
-  function eachMark(fn) {
-    S.layers.forEach(function (L) {
+  function eachMark(fn, layers) {
+    (layers || S.layers).forEach(function (L) {
       L.lines.forEach(function (ln, i) {
         fn(ln, 0, 1, L, 'lines', i); fn(ln, 2, 3, L, 'lines', i);
       });
@@ -3920,18 +4348,37 @@
 
   // ---------------------------------------------------------------- opening
 
-  function showPicture(path, keep, after) {
+  function showPicture(path, keep, after, stay) {
     // `keep` is a trim change: the marks and results stay, only the pixels
     // under them are re-fetched. Opening a different picture keeps nothing.
+    var mine = S.load = {}, other = !S.image || S.image.path !== path;
+    endSecond();                    // it was laid over the picture that goes
+    if (other) { S.opening = path; S.later = null; }
+    answer();
+    // The marks on the page went when the other picture was asked for. When it
+    // does not open, the one still on screen gets its own back. Marks loaded
+    // from a file `stay`: their picture has moved, and is likely the open one.
+    function failed(why) {
+      if (S.load !== mine) return;
+      S.opening = null; sampleShown(); endSecond();
+      var was = other && S.image && kept(S.image.path);
+      if (stay && other && S.image) {
+        why = sentence(why) + ' The marks were put on the picture that is open.';
+        showPicture(S.image.path, false, after);
+      } else if (was) applyMarks(was);
+      else answer();
+      toast(why, true);
+    }
     busy(true);
     fetch(picURL('/api/imageinfo', path))
       .then(function (r) { return r.json(); })
       .then(function (info) {
-        if (info.error) { toast(info.error, true); return; }
+        if (info.error) { failed(info.error); return; }
         var img = new Image();
         img.onload = function () {
-          var had = S.image && keep;
-          S.bitmap = img;
+          if (S.load !== mine) return;       // another was asked for since
+          var had = S.image && keep, sized = had && S.image.w === info.w && S.image.h === info.h;
+          S.bitmap = img; S.opening = null;
           S.image = { path: path, w: info.w, h: info.h };
           // the output rectangle is the server's to decide: it comes out of
           // the keystone, not out of anything the page knows
@@ -3945,66 +4392,65 @@
           // changes what a millimetre is worth. Resolving it against the live
           // width on every use means trimming to the sheet keeps the same
           // declaration meaning the same edge, and the panel shows it move.
-          sizeState();
+          sizeState(); sampleShown();
           $('#btnBeside').classList.toggle('hidden', !info.marks);
-          S.cand = null; paintCand();        // detected in the old picture's pixels
-          if (!had) {
-            S.results = null; S.consensus = null;
-            $('#results').textContent = '';
-            $('#resultsHint').classList.remove('hidden');
-          } else if (S.results) {
-            // the marks moved with the trim, so last run's numbers are about
-            // a picture that is no longer on screen
-            S.results = null; S.consensus = null;
-            $('#results').textContent = '';
-            $('#resultsHint').classList.remove('hidden');
-          }
-          if (!had) fitView();
+          // Detected in the old picture's pixels, and the marks moved with a
+          // trim, so the last run's numbers are about a picture that is gone.
+          S.cand = null; S.look = null; paintCand();
+          if (!had || S.checked) clearReadouts();
+          if (!sized) fitView();             // a trim moves every pixel, the view's too
           showEditor(); paint();
           if (after) after();
+          keepMarks();                       // under the name of the picture now on screen
+          recheck(); answer(); look();
+          if (S.second) lineUp();            // asked for while this one was still opening
         };
-        img.onerror = function () { toast('that file did not decode as a picture', true); };
+        img.onerror = function () { failed('that file did not decode as a picture'); };
         img.src = picURL('/api/image', path);
       })
+      .catch(function (e) { failed(String(e.message || e)); })
       .finally(function () { busy(false); });
   }
 
-  function openImage(path) {
-    S.trim = null; S.trimEdit = false; S.trimDraft = null; S.found = null;
-    $('#trimFound').textContent = '';
-    showPicture(path, false, trimState);
+  // the list of test pictures names the one on screen, or none
+  function sampleShown() {
+    var s = $('#samples');
+    s.value = S.image ? S.image.path : '';
+    if (s.selectedIndex < 0) s.selectedIndex = 0;
   }
 
   // A different picture is a different document: the marks, the size and the
-  // history belong to the one it replaces. applyMarks sets its own and calls
-  // openImage itself, so the reset lives here and not there. There is no
-  // autosave, so what is on the page is asked about before it goes.
+  // history belong to the one it replaces. Its own from last time come back
+  // with it. What is on the page is asked about only if it could not be kept.
   function openFresh(path) {
-    var same = S.image && S.image.path === path;
-    if (!same && S.layers.length &&
-        !confirm('Discard the ' + S.layers.length + ' layers marked on ' +
+    // the same file again is new pixels under the same marks
+    if (S.image && S.image.path === path) { showPicture(path, true, trimState); return; }
+    if (S.layers.length && !S.kept &&
+        !sure('Discard the ' + S.layers.length + ' layers marked on ' +
                  (S.image ? S.image.path.split('/').pop() : 'this picture') + '?')) {
-      var s = $('#samples');
-      s.value = S.image ? S.image.path : '';
-      if (s.selectedIndex < 0) s.selectedIndex = 0;
+      sampleShown();
       return;
     }
-    if (!same) {
-      S.layers = []; S.nextId = 1; S.sel = null; S.pending = [];
-      S.undo = []; S.redo = [];
-      setPerspective('three'); setScale(null);
-      S.ref = null; S.refNote = null; S.consensus = null; S.consensusBoth = null;
-      camState();
-    }
-    openImage(path);
+    var was = kept(path), before = S.image && { path: S.image.path, trim: S.trim };
+    if (was) { applyMarks(was); S.back = was.layers.length > 0; return; }
+    S.layers = []; S.nextId = 1; S.sel = null; S.pending = [];
+    S.undo = []; S.redo = []; S.back = false;
+    setPerspective('three'); setScale(null);
+    S.ref = null; S.refNote = null; clearReadouts();
+    camState();
+    S.trim = null; S.trimEdit = false; S.trimDraft = null; S.found = null;
+    $('#trimFound').textContent = '';
+    showPicture(path, false, function () { trimState(); if (before) sameAs(before); });
     refreshLayers(); commit();
   }
 
+  function marksDoc() {
+    return { image: S.image, trim: S.trim, perspective: S.perspective, scale: S.scale,
+             reference: S.ref, layers: S.layers, nextId: S.nextId };
+  }
+
   function saveMarks() {
-    var blob = new Blob([JSON.stringify({
-      image: S.image, trim: S.trim, perspective: S.perspective, scale: S.scale,
-      reference: S.ref, layers: S.layers, nextId: S.nextId
-    }, null, 1)], { type: 'application/json' });
+    var blob = new Blob([JSON.stringify(marksDoc(), null, 1)], { type: 'application/json' });
     var a = el('a', {
       href: URL.createObjectURL(blob),
       download: (S.image ? S.image.path.split('/').pop().replace(/\.[^.]+$/, '') : 'marks') + '.marks.json'
@@ -4013,20 +4459,47 @@
     URL.revokeObjectURL(a.href);
   }
 
+  // The browser hands over a dropped picture's bytes and not where it lies, so
+  // the server keeps a copy to work from and says where. The same picture
+  // dropped again is the same copy, and finds its marks.
+  function dropped(file) {
+    if (!file) return;
+    if (/\.json$/i.test(file.name)) { loadMarks(file); return; }
+    busy(true);
+    fetch('/api/drop?name=' + encodeURIComponent(file.name || 'picture'), {
+      method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file
+    }).then(function (r) { return r.json(); }).then(function (d) {
+      if (d.error) { toast(d.error, true); return; }
+      openFresh(d.path);
+      toast('Working on a copy in ' + d.folder);
+    }).catch(function (e) { toast(String(e.message || e), true); })
+      .finally(function () { busy(false); });
+  }
+
   // The page already knows how to work out a surface's quad and which two
   // families give the horizon, so it sends those with the layers rather than
   // having the server derive them a second time in another language.
-  function exportPdf() {
+  // What is on the picture, to take away: 'pdf' for paper, 'png' to lay over
+  // the picture in a painting app. What is switched off under the picture is
+  // left out of both.
+  function exportAs(kind) {
     if (!S.image) { toast('open a picture first', true); return; }
-    var hz = horizonVps(null);
+    var fits = $('#showFits').checked, hz = fits && horizonVps(null), moves = [], B = laid();
+    function line(q, color, label) { return { path: [q.slice(0, 2), q.slice(2)], color: color, label: label }; }
+    if ($('#showMoves').checked) {
+      moves = (B ? thenAndNow() : strays().map(function (q) { return [q.segment, STRAY_COLOR, 'looks wrong, as drawn']; }))
+        .map(function (q) { return line(q[0], q[1], q[2]); }).concat(corrections());
+    }
+    if (B && B.fade < 0.5) B = null;                        // the first picture is the one on screen
+    var path = B ? B.path : S.image.path;
     var doc = {
-      path: S.image.path, w: S.image.w, h: S.image.h,
+      path: path, w: S.image.w, h: S.image.h,
       horizon: hz ? [hz[0].vp, hz[1].vp] : null,
-      horizon_color: $('#colHorizon').value,
+      horizon_color: $('#colHorizon').value, moves: moves,
       layers: S.layers.map(function (L) {
         var o = { kind: L.kind, name: L.name, color: L.color, hidden: !!L.hidden,
                   lines: L.lines, curves: L.curves, pts: L.pts, far: L.far, pairs: L.pairs,
-                  vp: L.vp };
+                  vp: fits ? L.vp : null };
         if (L.kind === 'surface') o.quad = surfaceQuad(L);
         if (L.kind === 'vault') o.ribs = L.ribs;
         if (L.kind === 'pattern' && patOut[L.id]) {
@@ -4052,28 +4525,32 @@
       })
     };
     busy(true);
-    fetch('/api/export_pdf', {
+    fetch('/api/export_' + kind, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ doc: doc, trim: S.trim, with_image: true })
+      body: JSON.stringify({ doc: doc, trim: B ? B.trim : S.trim, scale: S.scale, with_image: $('#showPicture').checked })
     }).then(function (r) {
       if (!r.ok) return r.json().then(function (e) { throw new Error(e.error || 'export failed'); });
       return r.blob();
     }).then(function (blob) {
       var a = el('a', { href: URL.createObjectURL(blob),
-        download: S.image.path.split('/').pop().replace(/\.[^.]+$/, '') + '.lines.pdf' });
+        download: path.split('/').pop().replace(/\.[^.]+$/, '') + '.lines.' + kind });
       a.click();
       URL.revokeObjectURL(a.href);
+      var mm = pxPerMM();
+      toast(kind === 'png' ? 'the overlay is ' + doc.w + ' x ' + doc.h + ' px, as the picture is here' + (S.trim ? ' (Save picture gives that one)' : '')
+        : mm ? 'the page is ' + num(doc.w / mm, 0) + ' x ' + num(doc.h / mm, 0) + ' mm, the real size: print it at 100 %'
+        : 'the page is 254 mm long; give the real size to print it at that size');
     }).catch(function (e) { toast(String(e.message || e), true); })
       .finally(function () { busy(false); });
   }
 
-  function applyMarks(d) {
+  function applyMarks(d, stay) {
     setPerspective(d.perspective || 'three');
     setScale(d.scale || null);
     S.ref = d.reference || null; S.refNote = null; camState();
     S.layers = d.layers || [];
     S.nextId = d.nextId || (S.layers.length + 1);
-    S.sel = null; S.results = null; S.consensus = null; S.consensusBoth = null;
+    S.sel = null; S.pending = []; S.back = false; clearReadouts();
     S.layers.forEach(function (L) {
       L.lines = L.lines || []; L.curves = L.curves || []; L.pts = L.pts || []; L.far = L.far || [];
       L.pairs = L.pairs || []; L.refs = L.refs || {};
@@ -4088,17 +4565,13 @@
       if (L.size === undefined) { L.size = 180; L.size_unit = 'cm'; L.on_ground = true; }
       if (L.kind === 'family') fitFamily(L, d.image ? [d.image.w, d.image.h] : null);
     });
-    if (d.image && (!S.image || S.image.path !== d.image.path)) {
-      // the marks are in the trimmed picture's coordinates, so the trim has
-      // to be restored with them or every one lands on different paint
-      openImage(d.image.path);
-      S.trim = d.trim || null;
-      if (S.trim) showPicture(d.image.path, true, trimState);
-    } else {
-      S.trim = d.trim || null;
-      S.trimEdit = false; S.trimDraft = null;
-      if (S.image) showPicture(S.image.path, true, trimState); else trimState();
-    }
+    // the marks are in the trimmed picture's coordinates, so the trim has to be
+    // restored with them or every one lands on different paint
+    S.trim = d.trim || null; S.trimEdit = false; S.trimDraft = null; S.found = null;
+    $('#trimFound').textContent = '';
+    var other = d.image && (!S.image || S.image.path !== d.image.path);
+    if (other || S.image) showPicture((other ? d : S).image.path, !other, trimState, stay);
+    else trimState();
     // loading a file is opening a document, not an edit: start its history
     // fresh rather than letting cmd-Z walk back into the previous picture's
     S.undo = []; S.redo = [];
@@ -4109,10 +4582,322 @@
   function loadMarks(file) {
     var fr = new FileReader();
     fr.onload = function () {
-      try { applyMarks(JSON.parse(fr.result)); }
+      try { applyMarks(JSON.parse(fr.result), true); }
       catch (e) { toast('that is not a marks file', true); }
     };
     fr.readAsText(file);
+  }
+
+  // ------------------------------------------------------- a second picture
+  // A later photograph of the drawing, or what it was drawn from, laid over
+  // this one. The server lines the two up and looks for each line in the second
+  // (core/stages.py). It is a view: nothing of it is kept or undone, and it
+  // goes when the picture under it does.
+
+  var NOW_COLOR = '#1fbf6b';
+
+  // The lines to look for, each with the point it should run to: the marked
+  // ones as they were checked and the ones that look wrong, or before anything
+  // is marked the ones the guess is made of. Not the arcs of a 5-point picture.
+  function followed() {
+    var out = [], r = reading(), per = ((r || {}).conditioning || {}).per_family || {}, g = S.cand && S.cand.guess;
+    if (S.perspective === 'five' || (r && r.verdict === 'undetermined')) return out;
+    function add(pts, f, at) {
+      var t = (f || {}).direction_deg * Math.PI / 180;
+      var to = !f ? null : f.vp ? [f.vp[0], f.vp[1], 1] : f.direction ? [f.direction[0], f.direction[1], 0]
+        : t === t ? [Math.cos(t), Math.sin(t), 0] : null;
+      if (to) out.push({ pts: pts, to: to, at: at || null });
+    }
+    function ends(q) { return [[q[0], q[1]], [q[2], q[3]]]; }
+    var by = per;
+    if (r) {
+      Object.keys(per).forEach(function (id) {
+        var L = layer(id);
+        if (!L || L.hidden) return;
+        L.lines.forEach(function (q, i) { add(ends(q), per[id], [L.id, 'lines', i]); });
+        L.curves.forEach(function (q, i) { add(q, per[id], [L.id, 'curves', i]); });
+      });
+    } else if (g && g.value && !S.cand.taken) {
+      by = S.cand.families;
+      g.conditioning.take.forEach(function (n) {
+        longest(n).forEach(function (i) { add(ends(S.cand.segs[i]), by[n]); });
+      });
+    }
+    strays().forEach(function (q) { if (q.corrected) add(ends(q.segment), by[q.to]); });
+    return out;
+  }
+
+  function compareWith(path) {
+    if (path === (S.opening || S.image.path)) { toast('that is the picture already open', true); return; }
+    endSecond();
+    S.second = { path: path, name: path.split('/').pop(), fade: 1, clicks: [], rows: [], cand: $('#showCand').checked };
+    if (S.opening) answer(); else lineUp();
+  }
+
+  // The picture just opened may be the one before it, photographed again. Asked
+  // without being told to, so it is only ever offered. It is also how a phone's
+  // photograph gets compared: dropped on the page is the one way in for those.
+  function sameAs(before) {
+    var path = S.image.path;
+    if (S.second) return;
+    post('/api/compare', { image: before.path, trim: before.trim, second: path }).then(function (r) {
+      if (!r.second || S.second || S.opening || S.image.path !== path) return;
+      S.later = before.path; answer();
+    }, function () { /* an offer not made */ });
+  }
+
+  function endSecond() {
+    var B = S.second;
+    if (!B) return;
+    if (B.picking && B.views[0]) S.view = B.views[0];
+    S.second = null;
+    $('#fadeBox').classList.add('hidden');
+    if (B.bitmap) $('#showCand').checked = B.cand;
+    paint(); answer();
+  }
+
+  // Lines the two up and follows the lines. Once the map between them is known
+  // it goes back with the question, which then costs a fraction.
+  function lineUp() {
+    var B = S.second, ask = B.asked = followed(), H = B.picking ? null : B.H;
+    B.busy = true; answer();
+    post('/api/compare', {
+      image: S.image.path, trim: S.trim, second: B.path, H: H, pairs: spots(), scale: S.scale,
+      lines: ask.map(function (q) { return q.pts; }), to: ask.map(function (q) { return q.to; })
+    }).then(function (r) {
+      if (S.second !== B || B.asked !== ask) return;       // put away, or asked again since
+      B.busy = false;
+      if (r.error) { toast(r.error, true); if (!B.H) endSecond(); return; }
+      B.why = r.lineup.why;
+      if (!r.second) { answer(); return; }
+      if (!H) { B.H = r.lineup.value; B.how = r.lineup.conditioning; }
+      B.odd = (r.spots || {}).value;
+      B.changes = r.changes || null;
+      B.rows = ((r.changes || {}).value || []).map(function (x, i) { return Object.assign({}, ask[i], x); });
+      if (H) { refollow(); paint(); answer(); return; }
+      var img = new Image();
+      img.onload = function () {
+        if (S.second !== B) return;
+        B.bitmap = img; B.trim = r.second;
+        if (B.picking) { S.view = B.views[0]; B.picking = false; }
+        $('#showCand').checked = false; $('#showMoves').checked = true;
+        $('#fadeBox').classList.remove('hidden'); $('#fade').value = B.fade;
+        refollow(); paint(); answer();
+      };
+      img.onerror = function () { if (S.second === B) { toast('the second picture did not decode', true); endSecond(); } };
+      img.src = '/api/image?path=' + encodeURIComponent(B.path) + '&trim=' + encodeURIComponent(JSON.stringify(r.second));
+    }).catch(function (e) {
+      if (S.second !== B) return;
+      toast(String(e.message || e), true);
+      if (B.H) { B.busy = false; answer(); } else endSecond();
+    });
+  }
+
+  // the marks, or what Detect found, may have changed since it was asked
+  function refollow() {
+    var B = S.second;
+    if (B && B.bitmap && !B.busy && !B.picking && JSON.stringify(followed()) !== JSON.stringify(B.asked)) lineUp();
+  }
+
+  // What there is something to say about: the lines that had to move, then the
+  // right ones that have moved off.
+  function listed() {
+    var B = S.second, m = ((B.changes || {}).conditioning || {}).mark_accuracy_px;
+    return B.rows.filter(function (r) { return r.was_px > m; })
+      .concat(B.rows.filter(function (r) { return !(r.was_px > m) && r.now_px > m; }));
+  }
+
+  // right before, and neither the old stroke nor a new one is there
+  function lost() {
+    var m = ((S.second.changes || {}).conditioning || {}).mark_accuracy_px;
+    return S.second.rows.filter(function (r) { return !(r.was_px > m) && r.state === 'gone'; });
+  }
+
+  function then(r) { return r.pts[0].concat(r.pts[r.pts.length - 1]); }
+
+  function thenAndNow() {
+    var out = lost().map(function (r) { return [then(r), STRAY_COLOR, 'not found again']; });
+    listed().forEach(function (r) {
+      out.push([then(r), STRAY_COLOR, 'as it was']);
+      if (r.now && r.state !== 'same') out.push([r.now, NOW_COLOR, 'as it is now']);
+    });
+    return out;
+  }
+
+  function drawSecond(g) {
+    g.save();
+    thenAndNow().forEach(function (q) { cased(g, q[0], q[1]); });
+    listed().forEach(function (r, i) { numbered(g, then(r), i + 1); });
+    g.restore();
+  }
+
+  function flip() {
+    var B = S.second;
+    if (B.picking) {
+      B.views[B.on] = { x: S.view.x, y: S.view.y, k: S.view.k };
+      B.on = 1 - B.on;
+      if (B.views[B.on]) { S.view = B.views[B.on]; paint(); } else fitView();
+    } else if (B.bitmap) {
+      $('#fade').value = B.fade = B.fade < 0.5 ? 1 : 0;
+      paint();
+    }
+    answer();
+  }
+
+  // Spots clicked in both, for two pictures that do not line up by themselves.
+  // One list of clicks, two to a spot, in whichever picture comes first.
+  function spots() {
+    var out = [], c = S.second.clicks;
+    for (var i = 0; i + 1 < c.length; i += 2) {
+      var a = c[i][0] ? c[i + 1] : c[i], b = c[i][0] ? c[i] : c[i + 1];
+      out.push([a[1], a[2], b[1], b[2]]);
+    }
+    return out;
+  }
+
+  function pick() {
+    var B = S.second;
+    function on() {
+      if (S.second !== B) return;
+      B.views = [{ x: S.view.x, y: S.view.y, k: S.view.k }, null];
+      B.picking = true; B.on = 0;
+      $('#fadeBox').classList.add('hidden');
+      fitView(); answer();
+    }
+    if (B.raw) { on(); return; }
+    var img = new Image();
+    img.onload = function () { B.raw = img; on(); };
+    img.onerror = function () { toast('the second picture did not decode', true); };
+    img.src = '/api/image?path=' + encodeURIComponent(B.path);
+  }
+
+  function unpick() {                     // back to how they lay, if they did
+    var B = S.second;
+    if (!B.bitmap) { endSecond(); return; }
+    B.picking = B.busy = false; B.asked = B.asked || []; S.view = B.views[0];
+    $('#fadeBox').classList.remove('hidden');
+    refollow(); paint(); answer();
+  }
+
+  function spot(w) {
+    var B = S.second, c = B.clicks, P = shown();
+    if (w[0] < 0 || w[1] < 0 || w[0] > P.w || w[1] > P.h) return;
+    if (c.length % 2 && c[c.length - 1][0] === B.on) c.pop();       // a better place for the same spot
+    c.push([B.on, w[0], w[1]]);
+    if (c.length % 2) { flip(); return; }
+    paint(); answer();
+    if (c.length >= 8) lineUp();
+  }
+
+  function unspot() {
+    var B = S.second, c = B.clicks.pop();
+    if (c && c[0] !== B.on) flip();
+    paint(); answer();
+  }
+
+  function drawSpots(g) {
+    var B = S.second, half = B.clicks.length % 2;
+    g.save();
+    B.clicks.forEach(function (c, i) {
+      if (c[0] !== B.on) return;
+      var p = toScreen([c[1], c[2]]);
+      g.lineWidth = 2; g.strokeStyle = STRAY_COLOR;
+      g.beginPath(); g.arc(p[0], p[1], 5, 0, 6.2832); g.stroke();
+      badge(g, [p[0] + 14, p[1] - 12], Math.floor(i / 2) + 1);
+    });
+    g.font = '600 13px system-ui';
+    var t = (B.on ? B.name : S.image.path.split('/').pop()) + ': ' + (half && B.clicks[B.clicks.length - 1][0] !== B.on
+      ? 'now the same spot here' : 'click a spot you can find in both');
+    g.fillStyle = 'rgba(16,21,29,.85)'; g.fillRect(8, 8, g.measureText(t).width + 16, 26);
+    g.fillStyle = '#fff'; g.fillText(t, 16, 26);
+    g.restore();
+  }
+
+  var BECAME = {
+    right: function (r, len) { return 'put right, was ' + len(r.was_px) + ' off'; },
+    closer: function (r, len) { return 'closer: ' + len(r.now_px) + ' off, was ' + len(r.was_px); },
+    further: function (r, len) { return 'further off: ' + len(r.now_px) + ', was ' + len(r.was_px); },
+    as_far: function (r, len) { return 'drawn again, and no nearer: ' + len(r.now_px) + ' off'; },
+    same: function (r, len) { return 'no measurable change: ' + len(r.was_px) + ' off'; },
+    beside: function () { return 'a new line runs right, and the old one still shows'; },
+    gone: function () { return 'the old line is gone, and no new one was found'; },
+    faint: function () { return 'too faint to follow'; },
+    far: function (r, len) { return len(r.was_px) + ' off, too far to be followed'; },
+    outside: function () { return 'not in the second picture'; }
+  };
+
+  function composeSecond(host, say, act, len) {
+    var B = S.second, name = (S.opening || S.image.path).split('/').pop(), n = Math.floor(B.clicks.length / 2);
+    var away = ['Put it away', endSecond, 'Back to ' + name + ' alone.'], why = B.why;
+    if (B.picking) {
+      say('head', B.clicks.length % 2 ? 'Now the same spot in the other picture' : 'Click a spot you can find in both');
+      say('why', n + ' of ' + (n >= 4 && why ? 8 : 4) + ' so far. Four are enough for two photographs of one drawing, and a picture that differs more takes 8. ' +
+        'Take corners and crossings, spread over the whole picture. Dragging moves the picture.');
+      if (n >= 4 && why && !B.busy) say('why warn', n < 8 ? 'Four were not enough for these two, so they take 8.' : sentence(why));
+      act(['Undo the last spot', unspot, 'Backspace does it too.'], ['Stop', unpick, 'Escape does it too.']);
+      return;
+    }
+    if (!B.bitmap) {
+      if (B.busy || !why) { say('why', 'Lining up ' + B.name + ' with ' + name + '\u2026'); act(away); return; }
+      say('head', 'They do not line up by themselves');
+      say('why', sentence(why));
+      act(['Click the same spots in both', pick], away);
+      return;
+    }
+    var c = (B.changes || {}).conditioning || {}, fix = B.rows.filter(function (r) { return r.was_px > c.mark_accuracy_px; });
+    var done = fix.filter(function (r) { return r.state === 'right'; }).length, all = listed();
+    if (!B.changes) {
+      say('head', 'Lined up');
+      say('why', S.look || S.checking || B.busy ? 'Looking for its lines\u2026'
+        : S.perspective === 'five' ? 'The arcs of a 5-point picture are looked at one over the other, not followed.'
+        : 'There are no lines to follow until the perspective is found.');
+    } else if (B.changes.verdict === 'undetermined') {
+      say('head', 'Lined up, and nothing to say of the lines');
+      say('why', sentence(B.changes.why));
+    } else {
+      if (fix.length || !all.length) say('head', !fix.length ? 'No line had to be put right'
+        : done === fix.length ? (done === 1 ? 'The line has been put right' : 'All ' + done + ' lines have been put right')
+        : !done ? (fix.length === 1 ? 'The line is not right yet' : 'None of the ' + fix.length + ' lines is right yet')
+        : done + ' of ' + fix.length + ' lines ha' + (done === 1 ? 's' : 've') + ' been put right');
+      all.forEach(function (r, i) {
+        if (i === fix.length) say(fix.length ? 'why warn' : 'head', (all.length - i) + (all.length - i === 1 ? ' line that was right is' : ' lines that were right are') + ' off now');
+        var b = el('button', { className: 'small ghost stray', title: 'Show this line', textContent: (i + 1) + '. ' + BECAME[r.state](r, len) });
+        b.onclick = function () { $('#showMoves').checked = true; goTo(listed()[i].now || then(listed()[i])); };
+        host.append(b);
+      });
+      var none = lost().length, still = B.rows.filter(function (r) { return r.state === 'same'; }).length;
+      if (!all.length && still) say('why', still + ' lines were followed, and they are where they were.');
+      if (none) say('why', none + ' other line' + (none === 1 ? ' was' : 's were') + ' not found again: orange, with no number.');
+      if (all.length) say('why', 'Orange is a line as it was, green as it is now, dashed where it should run.');
+      say('why', 'Where nothing changed the two photographs disagree by up to ' + len(c.disagree_px) + ', so a smaller change does not show.');
+    }
+    if (B.odd && B.how.n_points) say('why', 'Of the spots you clicked, number ' + (B.odd.spot + 1) + ' fits the others least. They put it ' + len(B.odd.off_px) + ' away.');
+    say('why', (B.how.n_points ? 'Lined up on the ' + B.how.n_points + ' spots you clicked.' : 'Lined up on ' + B.how.places + ' places the two have in common.') +
+      ' The slider under the picture fades from one to the other, and C flips them.');
+    act(['Go on with this one', goOn, 'Open ' + B.name + ' with the marks carried over, each moved to where its line is now.'], away);
+    if (B.clicks.length) act(['More spots', pick]);
+  }
+
+  // The later photograph becomes the picture: the marks go with it, and only
+  // the ones whose lines were drawn again are moved (PLAN.md section 9).
+  function goOn() {
+    var B = S.second, d = JSON.parse(JSON.stringify(marksDoc())), z = B.trim.out[0] / S.image.w, lost = 0, was = kept(B.path);
+    if (was && was.layers.length && !sure(B.name + ' has marks from last time. Replace them with these?')) return;
+    B.rows.forEach(function (r) {
+      var L = r.at && d.layers.filter(function (X) { return X.id === r.at[0]; })[0];
+      if (!L) return;
+      if (!r.now) { lost++; return; }
+      L[r.at[1]][r.at[2]] = r.at[1] === 'lines' ? r.now : [r.now.slice(0, 2), r.now.slice(2)];
+    });
+    if (z !== 1) {
+      eachMark(function (a, ix, iy) { a[ix] *= z; a[iy] *= z; }, d.layers);
+      d.reference = null;                  // a camera belongs to the pixels it was solved on
+    }
+    d.trim = B.trim; d.image = { path: B.path, w: B.trim.out[0], h: B.trim.out[1] };
+    applyMarks(d);
+    toast(!d.layers.length ? 'working on ' + B.name : lost
+      ? 'the marks came along, but ' + lost + ' line' + (lost === 1 ? ' was' : 's were') + ' not found: look at where ' + (lost === 1 ? 'it is' : 'they are')
+      : 'the marks came along', !!lost);
   }
 
   // ------------------------------------------------------------------- wiring
@@ -4136,6 +4921,7 @@
       (list || []).forEach(function (f) {
         s.append(el('option', { value: f.path, textContent: f.name + '  (' + f.w + 'x' + f.h + ')' }));
       });
+      sampleShown();
     });
 
     $('#samples').onchange = function (e) { if (e.target.value) openFresh(e.target.value); };
@@ -4146,6 +4932,16 @@
         title: 'Open a picture'
       }).then(function (p) { if (p) openFresh(Array.isArray(p) ? p[0] : p); });
     };
+
+    $('#btnCompare').onclick = function () {
+      if (!S.image) { toast('open a picture first', true); return; }
+      if (!window.LK || !LK.browse) { toast('file browser unavailable', true); return; }
+      LK.browse({
+        mode: 'file', exts: ['.jpg', '.jpeg', '.png', '.tif', '.tiff', '.webp'],
+        title: 'Compare with a second picture'
+      }).then(function (p) { if (p) compareWith(Array.isArray(p) ? p[0] : p); });
+    };
+    $('#fade').oninput = function () { if (S.second) { S.second.fade = +this.value; paint(); } };
 
     trimState();
     $('#btnFindSheet').onclick = findSheet;
@@ -4169,7 +4965,6 @@
     $('#perspective').onchange = function (e) {
       setPerspective(e.target.value);   // which also drops the stale answer
       commit();
-      if (consensusReady()) runConsensus();
     };
     setPerspective(S.perspective);
     ['#sizeValue', '#sizeUnit', '#sizeAlong'].forEach(function (q) {
@@ -4177,7 +4972,6 @@
         setScale({ value: $('#sizeValue').value, unit: $('#sizeUnit').value,
                    along: $('#sizeAlong').value });
         commit();
-        if (consensusReady()) runConsensus();
       };
     });
     $('#btnSizeClear').onclick = function () { setScale(null); commit(); };
@@ -4197,7 +4991,7 @@
     $('#edColor').oninput = function () {
       var L = selected(); if (L) { L.color = $('#edColor').value; refreshLayers(); paint(); }
     };
-    $('#edColor').onchange = commit;
+    $('#edColor').onchange = $('#edName').onchange = commit;
     $('#colHorizon').oninput = $('#colMoves').oninput = paint;
     $('#btnDelLayer').onclick = function () {
       var L = selected(); if (!L) return;
@@ -4225,13 +5019,15 @@
     $('#btnCamClear').onclick = cameraClear;
     $('#btnCamOut').onclick = cameraOut;
     $('#btnCheck').onclick = runCheck;
-    $('#btnConsensus').onclick = runConsensus;
+    $('#btnOpenHere').onclick = function () { $('#btnOpen').click(); };
+    $('#btnClearAll').onclick = clearAll;
     $('#btnSave').onclick = saveMarks;
-    $('#btnPdf').onclick = exportPdf;
+    $('#btnPdf').onclick = function () { exportAs('pdf'); };
+    $('#btnOverlay').onclick = function () { exportAs('png'); };
     $('#btnLoad').onclick = function () { $('#fileLoad').click(); };
     $('#btnBeside').onclick = function () {
       if (!S.image) return;
-      if (S.layers.length && !confirm('Replace the ' + S.layers.length +
+      if (S.layers.length && !sure('Replace the ' + S.layers.length +
           ' layers already marked?')) return;
       fetch('/api/marks?path=' + encodeURIComponent(S.image.path))
         .then(function (r) { return r.json(); })
@@ -4240,7 +5036,7 @@
     };
     $('#fileLoad').onchange = function (e) { if (e.target.files[0]) loadMarks(e.target.files[0]); };
     $('#btnFit').onclick = fitView;
-    $('#btnDetect').onclick = runDetect;
+    $('#btnDetect').onclick = function () { runDetect(); };
     $('#btnUpright').onclick = upright;
     // a preset fills the four fields; changing one by hand makes them the
     // user's own
@@ -4261,7 +5057,7 @@
     c.addEventListener('mousedown', onDown);
     c.addEventListener('dblclick', function (e) {
       e.preventDefault();
-      if (!S.image) return;
+      if (!S.image || (S.second && S.second.picking)) return;
       var L = selected(), p = canvasXY(e), w = toWorld(p[0], p[1]), own = 0;
       // the double-click's own clicks, which a family takes as a run's points
       while (own < 2 && own < S.pending.length) {
@@ -4287,11 +5083,31 @@
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
     window.addEventListener('resize', paint);
+    new ResizeObserver(paint).observe(c);       // the bars above and below it wrap
+
+    var over = function (on) { document.body.classList.toggle('dropping', on); };
+    window.addEventListener('dragover', function (e) { e.preventDefault(); over(true); });
+    window.addEventListener('dragleave', function (e) { if (!e.relatedTarget) over(false); });
+    window.addEventListener('drop', function (e) {
+      e.preventDefault(); over(false); dropped(e.dataTransfer.files[0]);
+    });
+    window.addEventListener('paste', function (e) {
+      var f = e.clipboardData && e.clipboardData.files[0];
+      if (f) { e.preventDefault(); dropped(f); }
+    });
 
     window.addEventListener('keydown', function (e) {
       // in a text field cmd-Z is the field's own undo, which the early
       // return above leaves alone
-      if (/^(INPUT|SELECT|TEXTAREA)$/.test((e.target.tagName || ''))) return;
+      if (/^(INPUT|SELECT|TEXTAREA)$/.test((e.target.tagName || '')) && e.target.type !== 'range') return;
+      var B = S.second, cmd = e.metaKey || e.ctrlKey;
+      if (B && e.key === 'c' && !cmd) { flip(); return; }
+      if (B && B.picking) {                 // the marks are out of sight, so out of reach
+        if (e.key === 'Backspace' || (cmd && e.key === 'z')) { e.preventDefault(); unspot(); }
+        else if (e.key === 'Escape') unpick();
+        else if (e.key === 'f') fitView();
+        return;
+      }
       if ((e.metaKey || e.ctrlKey) && (e.key === 'z' || e.key === 'Z')) {
         e.preventDefault(); if (e.shiftKey) redo(); else undo(); return;
       }
@@ -4320,6 +5136,17 @@
     refreshLayers();
     paint();
     commit();                       // the empty page is a state you can get back to
+
+    // A reload goes on where it was. A new window is asked: last time may
+    // have been another day's drawing.
+    var last = null, tab = null;
+    try { last = localStorage.getItem(LAST); tab = sessionStorage.getItem(LAST); } catch (e) { /* no store: nothing kept */ }
+    if (tab) openFresh(tab);
+    else if (last) {
+      $('#btnLast').textContent = 'Continue with ' + last.split('/').pop();
+      $('#btnLast').classList.remove('hidden');
+      $('#btnLast').onclick = function () { openFresh(last); };
+    }
   }
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);

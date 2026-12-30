@@ -22,8 +22,13 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import io
 import json
+import re
+import shutil
+import subprocess
+import tempfile
 from itertools import combinations
 from pathlib import Path
 
@@ -36,6 +41,7 @@ from core import camera_io as CIO
 from core import checks as C
 from core import consensus as K
 from core import curvi as CV
+from core import figure as F
 # `K` is the camera matrix inside _run_one, which shadows the module there, so
 # the one place the scaled mark accuracy lives needs a name of its own. A flat
 # 9 px under-flags every scan bigger than the one it was measured on.
@@ -43,6 +49,7 @@ from core.consensus import _mark_px as _mark_accuracy
 from core import pattern as PT
 from core import rectify as RC
 from core import rhythm as R
+from core import stages as ST
 from core import trim as TR
 from core import vp as V
 from labkit import browse as LKB
@@ -54,6 +61,11 @@ app.register_blueprint(LKB.flask_blueprint())
 
 OPENS = (".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp", ".bmp")
 MAX_SIDE = 4000
+# Detect edges looks at a picture no longer than this, the size of the test pictures its
+# limits were set on. In photographs of 4000 px its longest lines reached 61 % as far and
+# the type changed in one of four (PLAN.md section 64)
+LOOK_SIDE = 1280
+DROPS = Path.home() / "Pictures" / "Persimmon"      # where a dropped picture is kept
 
 
 def _err(msg, code=400):
@@ -323,7 +335,61 @@ def imageinfo():
                     "marks": (p.parent / (p.stem + ".marks.json")).is_file()})
 
 
+@app.post("/api/drop")
+def drop():
+    """A picture dropped on the page, kept where every other request can read it.
+
+    The browser hands over its bytes and never its path. The copy is named by
+    what is in it, so the same picture dropped twice is one file with one set
+    of marks. An iPhone's HEIC, which nothing here decodes, is turned into a
+    JPEG by macOS. Only application/octet-stream is taken: another website can
+    send a page like this a plain form, and has to ask first to send that.
+    """
+    if request.mimetype != "application/octet-stream":
+        return _err("a dropped picture is sent as application/octet-stream", 415)
+    raw, name = request.get_data(), Path(request.args.get("name", ""))
+    ext = name.suffix.lower()
+    stem = re.sub(r"[^\w .-]+", "_", name.stem).strip(" .")[:60] or "picture"
+    stem += "-" + hashlib.sha256(raw).hexdigest()[:8]
+    if ext in (".heic", ".heif"):
+        if not shutil.which("sips"):
+            return _err("HEIC is converted by macOS; on this computer, save it as JPEG first")
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "in.heic").write_bytes(raw)
+            subprocess.run(["sips", "-s", "format", "jpeg", "-s", "formatOptions", "best",
+                            d + "/in.heic", "--out", d + "/out.jpg"], capture_output=True, timeout=60)
+            made = Path(d) / "out.jpg"
+            raw, ext = made.read_bytes() if made.is_file() else b"", ".jpg"
+    elif ext not in OPENS:
+        return _err(f"{ext or 'that'} is not an image this opens")
+    if not raw or cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_REDUCED_COLOR_8) is None:
+        return _err("that file did not decode as an image")
+    p = DROPS / (stem + ext)
+    try:
+        DROPS.mkdir(parents=True, exist_ok=True)
+        if not p.is_file():
+            p.write_bytes(raw)
+    except OSError as exc:
+        return _err(f"the picture could not be kept in {DROPS}: {exc.strerror}", 500)
+    return jsonify({"path": str(p), "folder": str(DROPS).replace(str(Path.home()), "~")})
+
+
 # ------------------------------------------------------------- the accelerator
+
+# the lengths and places in Detect's answer that are not named *_px
+_PLACES = {"segments", "segs", "segment", "corrected", "pts", "point", "vp", "vps", "patch", "costs"}
+
+
+def _blown(o, k, on=False):
+    """Detect's answer about a picture it looked at smaller, in the pixels of the
+    picture itself: every length and place in it `k` times as large."""
+    if isinstance(o, dict):
+        return {n: [*v[:2], v[2] * k] if n == "horizon" and v else
+                _blown(v, k, on or n in _PLACES or n.endswith("_px")) for n, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [_blown(v, k, on) for v in o]
+    return o * k if on and isinstance(o, (int, float)) and not isinstance(o, bool) else o
+
 
 @app.post("/api/detect")
 def detect():
@@ -359,25 +425,37 @@ def detect():
         im, _ = _load(p, b.get("trim"))
     except (ValueError, json.JSONDecodeError) as exc:
         return _err(str(exc))
+    # from here to the answer everything is in pixels of the picture as looked at
+    z = min(1.0, LOOK_SIDE / max(im.shape[:2]))
+    if z < 1:
+        im = cv2.resize(im, None, fx=z, fy=z, interpolation=cv2.INTER_AREA)
+    say = lambda o: jsonify(o if z == 1 else _blown(o, 1 / z))
+    marked = None if marked is None else marked * z
     # on the trimmed picture, or the desk and the drafting board get their own
     # vanishing-point families and they are the straightest lines in the frame
     s, gray = V.lines(im, min_len=min_len, join=join_pct / 100)
     ih, iw = gray.shape[:2]
-    # a straightened picture's wedges have the longest straight edges in it
+    # a straightened picture's wedges have the longest straight edges in it, and
+    # a trimmed one keeps some of the paper's own edge down its sides
     t = _trim(b.get("trim"))
-    if t and t["outline"] is not None and len(s):
-        s = s[V.not_edge(s, RC._apply(_homography(b.get("trim"), 0, 0), t["outline"]))]
+    pp = [v * z for v in t["pp"]] if t and t["pp"] else None
+    rim = None if t is None else (np.array([[0, 0], [iw, 0], [iw, ih], [0, ih]], float) if t["outline"] is None
+                                  else RC._apply(_homography(b.get("trim"), 0, 0), t["outline"]) * z)
+    inner = lambda s: s if rim is None or not len(s) else s[V.not_edge(s, rim)]
+    s = inner(s)
     arcs = AR.find(gray)
-    found = AR.vault(s, gray)
+    found = {**AR.vault(s, gray), "px": 1 / z}
     s = s[~found["chords"]]            # a curve's chords are no lines, and they would make families
+    # a piece of the paper's edge too far in to be told for it grows along it
+    s = inner(V.grow(s, gray, join_pct / 100))
     axis = V.fit(marked) if marked is not None and len(marked) >= 2 else np.zeros(3)
     if abs(axis[2]) > 1e-12:           # what the user marked outranks what was found
         found.update(point=(axis[:2] / axis[2]).tolist(), rms_px=None, lines=len(marked))
     else:
         marked = None
     if not len(s):
-        return jsonify({"segments": [], "families": [], "arches": arcs,
-                        "note": "no line segments found at this minimum length"})
+        return say({"segments": [], "families": [], "arches": arcs,
+                    "note": "no line segments found at this minimum length"})
     known = None if found["point"] is None else np.r_[found["point"], 1.0]
     fams = V.vps(s, (ih, iw), n=int(b.get("n", 6)), tol=tol, floor=floor, known=known)
     merged = V.merge(s, fams, (ih, iw), tol=tol, apart=merge_deg)
@@ -403,12 +481,17 @@ def detect():
     along = next((str(i) for i, (v, m) in enumerate(merged) if (m & on).sum() * 2 > max(on.sum(), m.sum())), None)
     if marked is not None and along is None:     # no line found runs there, and the marks say it is the axis
         along, fam["marked"], vp["marked"] = "marked", marked, axis
-    g = K.guess(fam, vp, image_size=(iw, ih), pp=t and t["pp"], along=along)
+    g = K.guess(fam, vp, image_size=(iw, ih), pp=pp, along=along)
     # a vault's ceiling is curved, so the stone courses across it lie in no one plane
-    pats = [q for q in PT.found(fam, vp, g, (iw, ih), pp=t and t["pp"]) if known is None or q["plane"] != "ceiling"]
+    pats = [q for q in PT.found(fam, vp, g, (iw, ih), pp=pp) if known is None or q["plane"] != "ceiling"]
     for q in pats:
         q["segs"] = [c for n, i in q.pop("lines").items() for c in fam[n][i].tolist()]
     c = g.get("conditioning") or {}
+    # a family is made of lines that meet its point, so only the lines left
+    # over can say that one of them is misdrawn
+    stray = (C.undetermined(FIVE_STRAY) if b.get("perspective") == "five" else
+             K.astray(s[~np.any([m for _v, m in merged], axis=0)] if merged else s,
+                      {n: vp[n] for n in c.get("take", [])}, image_size=(iw, ih)))
     c["take"] = [n for n in c.get("take", []) if n != "marked"]     # the page has that one
     if c.get("vertical"):
         walls = {n: vp[n] for n in c["take"] if c["place"].get(n) == "wall"}
@@ -418,8 +501,8 @@ def detect():
                    s[on] if marked is None else marked, b.get("perspective"))
     if ribs:
         arcs = AR.beside(arcs, ribs["ribs"], AR.MOLDING * found["diag"])
-    return jsonify({"segments": s.tolist(), "families": out, "merged_from": len(fams),
-                    "guess": g, "patterns": pats, "arches": arcs, "ribs": ribs})
+    return say({"segments": s.tolist(), "families": out, "merged_from": len(fams),
+                "guess": g, "patterns": pats, "arches": arcs, "ribs": ribs, "astray": stray})
 
 
 def _homography(spec, w, h):
@@ -466,6 +549,54 @@ def retrim():
     if Bm is not None:
         pts = cv2.perspectiveTransform(pts.reshape(-1, 1, 2), Bm).reshape(-1, 2)
     return jsonify({"points": pts.tolist()})
+
+
+@app.post("/api/compare")
+def compare():
+    """A second picture laid over this one: a later photograph of the drawing,
+    or what it was drawn from.
+
+    The map between them is found in the pictures, or from spots clicked in both
+    (`pairs`), or taken as it was found last time (`H`) when only the marks have
+    changed. The second picture comes back as a trim that shows it in the first
+    one's frame, so every route that takes a trim can serve it. `lines` are runs
+    of points and `to` the point each should run to, and core/stages.py says
+    what became of them.
+    """
+    b = _body()
+    try:
+        src = _resolve(b.get("image") or "")
+        first, _ = _load(src, b.get("trim"))
+        second, _ = _load(_resolve(b.get("second") or ""), None)
+        pairs = _pts(b.get("pairs") or []).reshape(-1, 4)
+        lines = [_pts(q) for q in b.get("lines") or []]
+        if any(not len(q) or not np.ptp(q, 0).any() for q in lines):
+            raise ValueError("a line needs two points")
+        lines = [q.ravel() if len(q) == 2 else CV.chord(q)[0] for q in lines]
+        to = np.asarray(b.get("to") or [], float).reshape(-1, 3)
+        H = np.asarray(b["H"], float).reshape(3, 3) if b.get("H") else None
+        if len(lines) != len(to) or not np.isfinite(to).all() or (H is not None and not np.isfinite(H).all()):
+            raise ValueError("each line needs the point it should run to")
+    except (ValueError, TypeError, IndexError) as exc:      # a JSONDecodeError is a ValueError
+        return _err(str(exc))
+    out = {"lineup": ST.line_up(first, second, pairs) if H is None else C.readout(H.tolist(), "ok")}
+    if out["lineup"]["value"] is None:
+        return jsonify(out)
+    H = np.array(out["lineup"]["value"])
+    h, w = first.shape[:2]
+    z = min(1.0, MAX_SIDE / max(w, h))
+    size = [round(w * z), round(h * z)]
+    frame = lambda s: [[0, 0], [s[1] - 1, 0], [s[1] - 1, s[0] - 1], [0, s[0] - 1]]
+    out["second"] = {"corners": F.transfer(frame(first.shape), H).tolist(), "out": size,
+                     "outline": frame(second.shape), "note": f"Lined up with {src.name}.",
+                     "pp": (_trim(b.get("trim")) or {}).get("pp")}
+    # the numbers below are in the first picture's pixels, which the real size is about
+    more = {}
+    if lines:
+        more["changes"] = ST.changes(first, second, H, lines, to)
+    if len(pairs):
+        more["spots"] = ST.odd_spot(pairs)
+    return jsonify({**out, **_add_mm(more, _px_per_mm(b.get("scale"), w, h))})
 
 
 @app.post("/api/findsheet")
@@ -1202,7 +1333,7 @@ def _alt_cameras(doc, K, vps, vert):
 # What every check built on straight lines says of a 5-point picture.
 FIVE_ONLY = ("checked as 5-point, which draws straight edges as arcs: this is "
              "built on linear perspective's straight lines and is not answered "
-             "here. Consensus checks the 5-point picture itself")
+             "here. The 5-point picture itself is checked from its line families")
 
 
 def _camera(doc):
@@ -1746,28 +1877,36 @@ def _horizon(doc, K=None):
     return vps[ids[0]], vps[ids[1]]
 
 
-@app.post("/api/export_pdf")
-def export_pdf():
-    """The overlay as a vector PDF.
+@app.post("/api/export_<any(pdf, png):kind>")
+def export(kind):
+    """What is drawn on the picture, to take away from the screen.
 
-    A marks file says where the lines are; it does not let anyone look at
-    them. The geometry goes out as vectors and the picture as pixels on its
-    own layer, so the line work survives deleting the photograph.
+    `pdf` is the geometry as vectors with the picture as pixels on its own
+    layer, so the line work survives deleting the photograph, on a page of the
+    drawing's real size when that was given. `png` is the geometry alone, on
+    nothing, at the picture's own pixel size.
     """
     b = _body()
     doc = b.get("doc") or {}
     if not doc.get("w") or not doc.get("h"):
         return _err("no picture open, so there is nothing to draw the marks on")
     im = None
-    if b.get("with_image") and doc.get("path"):
+    if kind == "pdf" and b.get("with_image") and doc.get("path"):
         try:
             im, _t = _load(_resolve(doc["path"]), b.get("trim"))
             im = cv2.cvtColor(im, cv2.COLOR_BGR2RGB)
         except (ValueError, json.JSONDecodeError) as exc:
             return _err(str(exc))
     from core import export as EX      # matplotlib: 0.3 s off every start, paid at the first PDF
-    out = EX.pdf(doc, im)
-    name = Path(doc.get("path") or "marks").stem + ".lines.pdf"
+    scale, name = b.get("scale"), Path(doc.get("path") or "marks").stem + ".lines." + kind
+    if kind == "png":
+        return send_file(io.BytesIO(EX.png(doc)), mimetype="image/png",
+                         as_attachment=True, download_name=name)
+    ppm = _px_per_mm(scale, doc["w"], doc["h"])
+    if ppm and max(doc["w"], doc["h"]) / ppm > EX.MAX_IN * 25.4:
+        return _err(f"a PDF page stops at {EX.MAX_IN * 0.0254:.0f} m, and this picture is larger. "
+                    "Clear its real size to save it on a small page")
+    out = EX.pdf(doc, im, ppm, inches=ppm and scale.get("unit") in ("in", "ft"))
     return send_file(io.BytesIO(out), mimetype="application/pdf",
                      as_attachment=True, download_name=name)
 
@@ -2254,6 +2393,10 @@ def overlay():
     return send_file(io.BytesIO(buf.tobytes()), mimetype="image/png")
 
 
+FIVE_STRAY = ("5-point draws straight edges as arcs, so a straight line that misses "
+              "a vanishing point says nothing")
+
+
 def _families(b):
     """The marked families of a request, checked: (families, curves, size,
     mode, roles). `curves` are the lines marked by a run of points.
@@ -2363,7 +2506,7 @@ def upright():
     if len(fam) < 2:
         return jsonify(C.undetermined(
             "two line families at least: uprights and one horizontal, or two "
-            "horizontals. Detect edges and Take the guess, or mark them"))
+            "horizontals. Press Use these lines, or mark them"))
     s = K.stand(fam, image_size=size, roles=roles, pp=t and t["pp"])
     if s["K"] is None:
         return jsonify(C.undetermined(s["fit"].get("why") or "the lines give no camera"))
@@ -2449,11 +2592,15 @@ def consensus():
     With a `reference` camera (read from a .blend, .fspy or .json) a third
     reading comes back: what the same marks cost against THAT camera. One
     family is then enough, because the reference supplies the others.
+
+    `found` is the lines detection left in no family, and `astray` which of
+    them nearly run to one of the reconciled points: see `consensus.astray`.
     """
     b = _body()
     try:
         fam, curves, size, mode, roles = _families(b)
         ref = _reference(b, size)
+        loose = None if b.get("found") is None else _pts(b["found"]).reshape(-1, 4)
     except (ValueError, TypeError, IndexError) as exc:
         return _err(str(exc))
     w, h = size or (1000.0, 1000.0)
@@ -2471,6 +2618,8 @@ def consensus():
                 "a camera read from a file is a pinhole, which draws every "
                 "straight edge straight; a 5-point picture is priced against "
                 "its own camera only")
+        if loose is not None:
+            out["astray"] = C.undetermined(FIVE_STRAY)
         return jsonify(_add_mm(out, _px_per_mm(b.get("scale"), w, h)))
     bent, worst, mark = _chords(fam, curves, size)
     if len(fam) < (1 if ref else 2):
@@ -2520,7 +2669,12 @@ def consensus():
     # Attach the corrected line beside each drawn one, so the page can draw the
     # change instead of only naming it. These are the CLIPPED segments, which
     # are what the move was measured on.
+    # None for a reading that was refused: a line corrected to a point nobody
+    # pinned is a confident wrong answer (PLAN.md section 9).
+    points = {}
     for res in out.values():
+        if res.get("verdict") == "undetermined":
+            continue
         per = (res.get("conditioning") or {}).get("per_family") or {}
         for name, d in per.items():
             if d.get("vp"):
@@ -2533,6 +2687,7 @@ def consensus():
                 v = np.array([np.cos(t), np.sin(t), 0.0])
             else:
                 continue
+            points.setdefault(name, v)          # the free reading's, which comes first
             clipped, _miss = K._clip(fam[name], w, h)
             fixed = []
             for seg in clipped:
@@ -2540,6 +2695,10 @@ def consensus():
                 if q is not None:
                     fixed.append([round(float(x), 2) for x in q])
             d["corrected"] = fixed
+    if loose is not None:
+        out["astray"] = (C.undetermined(_bent_why(bent, worst, mark)) if bent else
+                         K.astray(loose, points, image_size=(w, h),
+                                  marked=np.vstack([fam[n] for n in points] or [np.empty((0, 4))])))
     # After the corrected segments, so those stay in pixels -- they are drawn
     # on the canvas, not read.
     return jsonify(_add_mm(out, _px_per_mm(b.get("scale"), w, h)))

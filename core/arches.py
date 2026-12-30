@@ -1478,8 +1478,9 @@ def repeats(found, V, gray, lines):
                 ribs.append({"pts": built[-1]["pts"], "verdict": P["family"], "run": round(abs(P["run"]) * P["p"] / z, 3)})
     count = {v: sum(P["family"] == v for P in done) for v in ("flat", "3D", "undetermined")}
     kinds = ", ".join(f"{n} {v}" for v, n in count.items() if n)
-    held = "" if moved is None else f" (\u00b1{moved[0]:.0f}, \u00b1{moved[1]:.0f})"
-    says = (f"Read about the point {N[0]:.0f}, {N[1]:.0f}{held} with {len(lines)} lines through it. "
+    px = found.get("px", 1)            # the picture's own pixels to one here, when it was looked at smaller
+    held = "" if moved is None else f" (\u00b1{moved[0] * px:.0f}, \u00b1{moved[1] * px:.0f})"
+    says = (f"Read about the point {N[0] * px:.0f}, {N[1] * px:.0f}{held} with {len(lines)} lines through it. "
             f"{len(done)} {'family' if len(done) == 1 else 'families'} of rib at one bay, {done[0]['p'] / done[0]['depth'] * 100:.0f} % "
             f"of the nearest rib's depth: {kinds}. Their teeth lie on that bay by chance {max(P['chance'] for P in done) * 100:.2g} % of the time at worst.")
     said = lambda v, off: f"{v:.2f}" + (f" \u00b1 {off:.2f}" if np.isfinite(off) else "")

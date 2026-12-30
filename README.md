@@ -12,6 +12,9 @@ It runs on your own machine: a small Python server and a page in your browser.
 
 ## What it does
 
+- **An answer as a picture opens**: the perspective it looks like, how far its
+  worst line is from that, which lines look wrong, and what to do next. Nothing is
+  used until you take it.
 - **Vanishing points and the horizon**, from families of lines, in 1-, 2- or
   3-point perspective.
 - **5-point perspective**, the curvilinear kind drawn with a compass. Lines
@@ -22,14 +25,23 @@ It runs on your own machine: a small Python server and a page in your browser.
   move together. Lines that only cross in the picture are left alone.
   Double-click inside four joined lines, as on a box's face, and the face
   becomes a surface.
-- **Consensus**: the nearest consistent perspective, and the move each line
-  needs to reach it.
+- **Check**: the nearest consistent perspective, and the move each line needs to
+  reach it. It follows your marks from then on.
+- **Lines that look wrong**: a line that belongs to no family, comes close to one of
+  the vanishing points and still misses it is named, with where it should run.
 - **Checks against that perspective**: circles and ellipses (including the
   circle in a square), arches and roofs, regular polygons, evenly spaced rows,
   proportion along an axis, symmetry, figures standing on one ground, cast
   shadows from the sun or a lamp, and things of known size.
-- **A guess at the perspective**: Detect edges says which type the lines fit
-  best, the lens, and how far the camera rolled and tipped.
+- **Detect edges** follows each line to both ends of its stroke, sorts the lines into
+  families, and says which type they fit best and how far the camera rolled and
+  tipped. It runs by itself when a picture opens.
+- **A second picture**: a later photograph of the same drawing, or what it was drawn
+  from, laid over the first. Two photographs of one drawing line up by themselves as a
+  rule; otherwise you click the same spots in both. For each line that was off it says
+  whether it has been put right.
+- **Guides**: a line from each vanishing point through the cursor, where a line begun
+  there has to run.
 - **Straighten** turns the picture to the type you select: the horizon level,
   the uprights parallel, and in 1-point the wall facing you. The marks move with
   it, and the file is not touched.
@@ -53,8 +65,10 @@ It runs on your own machine: a small Python server and a page in your browser.
 - **Cameras**: reads a camera solved in Blender or fSpy and measures your marks
   against it, and writes the camera your marks agree on as a Blender script.
 - **Photographs of a sheet** are trimmed to the sheet, with the keystone
-  undone.
-- **Output**: the marks as a `.json` file, and the overlay as a vector PDF.
+  undone. The page offers it when it finds one.
+- **Output**: the marks as a `.json` file; a vector PDF at the drawing's real size with
+  the corrections in it, to print and lay the drawing on; and the same lines on a
+  transparent PNG, to lay over the picture in a painting app.
 
 ## How to read the results
 
@@ -88,8 +102,10 @@ python3 -m venv .venv
 ```
 
 Then open <http://127.0.0.1:8830>. Use `--port` to pick another port. The
-server listens on 127.0.0.1 only and keeps nothing: your marks stay in the page
-until you save them.
+server listens on 127.0.0.1 only. Your marks are kept in the browser, picture by
+picture, and are back when you open the picture again; a saved file is the copy to
+keep. A picture you drop on the page is copied to `Pictures/Persimmon` in your home
+folder.
 
 You can also double-click a launcher:
 
@@ -105,28 +121,36 @@ camera from a `.blend` file.
 
 ## Using it
 
-1. **Open** a picture, or pick one of the test pictures.
-2. If it is a photograph of a sheet, use **Find sheet** or **Place corners**,
-   then **Apply**.
-3. Choose the perspective the picture claims: **3-point**, **2-point**,
-   **1-point** or **5-point**. This is the claim being checked, not a hint to
-   the solver.
-4. **Add** a layer, choose what it holds, and mark on the picture.
-   **Detect edges** offers line families, arches, a vault's ribs and patterned
-   surfaces, with a guess at the perspective; nothing is used until you click it.
-   **Take** puts the guess into layers. When a vault shows no point, mark three lines
-   running down it as a line family, select that layer and press **Detect edges**
-   again. When the families look wrong, pick the
+1. **Open** a picture, drop or paste one on the page, or pick one of the test
+   pictures. The **Answer** panel says what it looks like and what to do next.
+2. If it is a photograph of a sheet, press **Trim to the sheet** when the page offers
+   it, or use **Find sheet** or **Place corners**. Look at the four corners, then
+   **Apply**.
+3. **Use these lines** puts the detected lines into layers, sets the perspective to the
+   type they fit, and checks them. To hold the picture to another type, choose
+   **3-point**, **2-point**, **1-point** or **5-point**. This is the claim being checked,
+   not a hint to the solver.
+4. Or mark it yourself, which is the stricter test: **Add** a layer, choose what it
+   holds, and mark on the picture. **Detect edges** also offers arches, a vault's ribs
+   and patterned surfaces; nothing is used until you click it. When a vault shows no
+   point, mark three lines running down it as a line family, select that layer and press
+   **Detect edges** again. When the families look wrong, pick the
    kind of picture under *detection settings* (freehand, ruled or rendered,
    photograph, sparse), or set its four numbers.
-5. **Check** runs every check against the marks. **Consensus** finds the
-   nearest consistent perspective.
+5. The answer follows your marks once two families have two lines each. **Check** runs
+   every check at any time.
 6. **Straighten** turns the picture to the selected type, from the marked
    families with the uprights flagged. **Save picture** writes the result as a
    PNG. Undo takes it back.
-7. **Save marks** writes a `.json` file. When one sits next to a picture, the
-   app offers it on opening. **Save PDF** writes the marks as vector lines over
-   the picture.
+7. To correct a drawing, give its real size and press **Save PDF**. Print it at 100 %,
+   and measure the bar in its corner with a ruler to be sure. **Save overlay** writes the
+   same lines as a transparent PNG with the picture's own pixels. Both hold what is on
+   the screen, so the boxes under the picture decide what goes in.
+8. Once it is corrected, photograph it again and drop the photograph on the page, or
+   press **Compare...**. **Go on with this one** makes the later photograph the picture,
+   with the marks moved to where the lines are now.
+9. **Save marks** writes a `.json` file. When one sits next to a picture, the
+   app offers it on opening.
 
 Give the picture's real size (in mm, cm, m, in or ft) to get results in those
 units as well as pixels.
@@ -153,17 +177,19 @@ units as well as pixels.
 | pan | drag with no layer selected, middle-drag, alt- or shift-drag, or scroll |
 | zoom | pinch, or ⌘/ctrl + scroll |
 | fit the picture | `f`, or **Fit** |
+| go from one picture to the other, when two are open | `c`, or the slider under the picture |
 | end a run of points | `Enter`, or double-click |
 | join lines at a real corner | double-click where they meet, with no run of points begun |
 | make a face a surface | double-click inside four lines of two families joined at four corners |
 | remove the last mark | `Backspace` |
 | delete a placed point | ⌘-click |
 | cancel a pending mark | `Escape` |
+| undo the last spot, or stop, while clicking spots in two pictures | `Backspace`, `Escape` |
 | undo / redo | ⌘Z / ⇧⌘Z or ⌘Y (ctrl on Windows) |
 
 Each layer's colour is set in its editor. The bar under the picture has colour
-wells for the horizon and the correction lines, and the switches for the top
-view and for the picture itself, to see the marks alone.
+wells for the horizon and the correction lines, and the switches for the guides, the top
+view and the picture itself, to see the marks alone.
 
 ## Cameras in and out
 
@@ -185,7 +211,7 @@ header.
 ## Running the checks
 
 ```bash
-.venv/bin/python selfcheck.py        # 939 checks; about a minute and a half
+.venv/bin/python selfcheck.py        # 1039 checks; about a minute and a quarter
 .venv/bin/python core/consensus.py   # the consensus fit's own self-check
 .venv/bin/python core/figure.py      # proportion and symmetry
 ```
@@ -208,7 +234,8 @@ core/           the geometry, with no web code
   arches.py       arches and a vault's ribs found among the edges; the vault they belong to
   trim.py         a photograph trimmed to the artwork, keystone undone
   camera_io.py    cameras in from Blender, fSpy and JSON; out as a Blender script
-  export.py       the vector PDF
+  stages.py       two pictures of one drawing lined up, and what became of each line
+  export.py       the vector PDF and the transparent overlay
 static/         the page: index.html, app.js, app.css
 selfcheck.py    the verification suite
 testdata/       the pictures and marks the checks run on
@@ -222,13 +249,28 @@ whenever the toolkit is synced, so edits made here do not last.
 ## Limits
 
 Besides linear perspective, Persimmon handles 5-point, read as the
-stereographic projection a compass draws. In 5-point only Consensus answers.
-The other checks and Camera out are built on straight lines, and say so. 4- and
+stereographic projection a compass draws. In 5-point only the nearest perspective
+answers. The other checks and Camera out are built on straight lines, and say so. 4- and
 6-point, and photographs through a fisheye lens, are not handled.
 
 A curvilinear picture checked as 1-, 2- or 3-point is refused only when its
 lines are marked by three or more clicks. A line dragged as two points shows no
 bend, so such a picture can still be called consistent when it is not.
+
+Detected lines are sorted into families because they meet, so a perspective read from
+them alone always fits them. The test is the lines left over, and that is no all-clear:
+of single lines turned a little wrong in real drawings, it named about one in four. Your
+own marks are the stricter test. A line that is meant to slope can be named as wrong.
+
+Detect edges looks at a picture at 1280 pixels along its longer side at most, and *min
+length* counts in those pixels. When a photograph's sheet is not found, the paper's own
+edges are taken for lines of the drawing until you trim it by hand.
+
+Two pictures are compared at a time, and only straight lines are followed: arches,
+figures, patterns and the arcs of a 5-point picture are laid over each other and no more.
+The comparison was measured on simulated photographs of real drawings. It gave no line
+that nobody had touched a new place unless many others were drawn round it. A PDF is one
+page: a drawing larger than your printer's paper is not split over sheets.
 
 An arch is read for its shape, and its wall named, only once it turns through
 120°. Less of a curve than that is offered and left to you. A found arch can
@@ -261,13 +303,14 @@ truly is. On a heavily molded vault a point a few pixels out can still call a fl
 family 3D.
 
 Of ten photographs of vaults tried, one read by itself, two with three lines marked
-(one of them left undetermined), and seven gave nothing firm. Soft or small ribs give
-too few curves. A fan vault is refused or left undetermined, and a rule with too few of
-its own ribs there is refused. On a heavily molded Gothic vault only about a third of
-the curves follow the rule, since each rib has several edges, and a line moved by a
-pixel can tip the read between the rule and families, or change the ribs built from 34
-to 28. Three lines marked to a wrong point gave a read 14 times in 120, 5 of them firm.
-A vault in a picture claimed as 5-point is refused, since its rays bend.
+(one of them left undetermined), and seven gave nothing firm. The one that read by itself,
+a barrel, has one set of its flat ribs called 3D, because a curve changed from one edge of
+a wide beam to the other. Soft or small ribs give too few curves. A fan vault is refused or
+left undetermined, but for one try in thirty. On a heavily molded Gothic vault only about a
+third of the curves follow the rule, since each rib has several edges, and a line moved by a
+pixel can change the ribs built from 34 to 28. Three lines marked to a wrong point gave a
+read 19 times in 120, 4 of them firm. A vault in a picture claimed as 5-point is refused,
+since its rays bend.
 
 A pattern's long planks are given by their length in widths, which you type. It
 is not measured.

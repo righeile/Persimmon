@@ -118,6 +118,94 @@ def _join(s, gap, off=1.0, overlap=2.0):
         wts = [wts[i] for i in keep] + [w for _, _, w in new]
     return s
 
+
+def grow(s, g, gap=0.015, step=2.0):
+    """Every line run on to both ends of its stroke, and laid along all of it.
+
+    LSD gives a stroke up where it thins, bows by a degree or meets another,
+    so a line covered two thirds of the stroke it lies on. The picture still
+    has the rest: each line's own edge is followed out from its middle, one px
+    to either side, for as long as it is about half as strong as on the line
+    itself. A blank stretch longer than `gap` picture diagonals ends
+    it, and what follows a shorter one has to outweigh it. The line is then
+    fitted again along everything it followed, and tried again from its new
+    ends. g is the picture `lines` read; a gap of 0 grows nothing.
+
+    One px and no more: two let a line hop to the next stroke over. In 80
+    synthetic drawings 88 % of the strokes come out whole, from 55 %, and 80 %
+    of those planted in real pictures, from 31 % (PLAN §64).
+    """
+    if not len(s) or gap <= 0: return s
+    G = cv2.GaussianBlur(g, (0, 0), 1).astype(np.float32)
+    h, w = g.shape
+    faint = 0.45
+    slack = faint * gap * np.hypot(h, w) / step
+    lanes = np.arange(-3, 4)
+    s, live = s.copy(), np.arange(len(s))
+    for _ in range(6):                       # a line at most trebles each round
+        live = live[np.argsort(_len(s[live]))]      # like lengths together: one array holds them all
+        again = [live[:0]]
+        for i in np.array_split(live, len(live) // 150 + 1):
+            if not len(i): continue
+            q, L = s[i], _len(s[i])[:, None]
+            u = (q[:, 2:] - q[:, :2]) / L
+            E = np.clip(L, 30, 400)
+            t = np.arange(0, (L + 2 * E).max() + step, step)[None] - E
+            n, m = t.shape
+            x, y = q[:, :1] + t * u[:, :1], q[:, 1:2] + t * u[:, 1:]
+            on = (x > -.5) & (y > -.5) & (x < w - .5) & (y < h - .5) & (t <= L + E)
+            own = (t >= 0) & (t <= L)
+            X, Y = ((c[:, None] + lanes[:, None] * k[:, None, None]).reshape(-1, m).astype(np.float32)
+                    for c, k in ((x, -u[:, 1]), (y, u[:, 0])))
+            P = cv2.remap(G, X, Y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE).reshape(n, 7, m)
+            d = (P[:, 2:] - P[:, :-2]) * on[:, None]        # the slope across, the line's own way up
+            d *= np.sign((d[:, 1:4].sum(1) * own).sum(1))[:, None, None]
+            here, course = (cv2.blur(d.reshape(-1, m), (int(px / step) | 1, 1), borderType=cv2.BORDER_CONSTANT)
+                            .reshape(n, 5, m) for px in (5, 25))
+            lane = course[:, 1:4].argmax(1)[:, None] + 1
+            a, b, c, v = (np.take_along_axis(z, lane + k, 1)[:, 0]
+                          for z, k in ((course, -1), (course, 0), (course, 1), (here, 0)))
+            off = lane[:, 0] - 2 + np.clip((a - c) / 2 / np.minimum(a - 2 * b + c, -1e-6), -.5, .5)
+            v = np.clip(v / np.maximum((v * own).sum(1) / own.sum(1), 1e-6)[:, None], -.5, 1)
+            # an edge that only crosses here is steepest off to one side
+            v = np.where(np.abs(course.argmax(1) - 2) < 2, v, np.minimum(v, 0))
+            k, mid = np.arange(m), np.rint((L / 2 + E) / step).astype(int)
+
+            def end(v, on, mid):
+                run = np.cumsum(np.where(k < mid, 0, np.where(on, v - faint, -9)), 1)
+                lost = np.maximum.accumulate(np.maximum.accumulate(run, 1) - run > slack, 1)
+                return np.maximum(np.where(lost, -np.inf, run).argmax(1)[:, None], mid)
+            hi = end(v, on, mid)
+            lo = m - 1 - end(v[:, ::-1], on[:, ::-1], m - 1 - mid)
+            wt = W = np.maximum(v, 0) * (on & (k >= lo) & (k <= hi))
+            for _ in range(4):               # where it crosses another stroke it does not follow that one
+                S, T, TT, O, TO = ((W * z).sum(1)[:, None] for z in (1, t, t * t, off, t * off))
+                det = np.maximum(S * TT - T * T, 1e-6)
+                a, b = (S * TO - T * O) / det, (TT * O - T * TO) / det
+                W = wt * np.clip(1 - ((off - a * t - b) / 2) ** 2, 0, None) ** 2
+            A, B = (np.take_along_axis(t, z, 1) for z in (lo, hi))
+            nrm = np.c_[-u[:, 1], u[:, 0]]
+            ok = (B - A > 8)[:, 0]
+            s[i[ok]] = np.c_[tuple(q[:, :2] + z * u + (a * z + b) * nrm for z in (A, B))][ok]
+            again.append(i[ok & (_len(s[i]) > L[:, 0] + 4)])
+        live = np.concatenate(again)
+        if not len(live): break
+    # the pieces of one stroke are now the same line several times over: the longest stays
+    s = s[np.argsort(-_len(s), kind="stable")]
+    L = _len(s)
+    I, J = _pairs(s, 3.0)
+    a, b = np.minimum(I, J), np.maximum(I, J)
+    u = (s[:, 2:] - s[:, :2]) / L[:, None]
+    p, q = s[b, :2] - s[a, :2], s[b, 2:] - s[a, :2]
+    side = np.maximum(*(np.abs(z[:, 1] * u[a, 0] - z[:, 0] * u[a, 1]) for z in (p, q)))
+    t1, t2 = (p * u[a]).sum(1), (q * u[a]).sum(1)
+    over = np.minimum(np.maximum(t1, t2), L[a]) - np.maximum(np.minimum(t1, t2), 0)
+    same = (side < 1.75) & (over > 0.6 * L[b])       # a stroke's other edge runs 3-4 px off, and stays
+    keep = np.ones(len(s), bool)
+    for x, y in sorted(zip(a[same], b[same])):
+        if keep[x]: keep[y] = False
+    return s[keep]
+
 def _hits(mx, my, dx, dy, V, tol):
     """_deg(mx, my, dx, dy, v) < tol for each row v of V, one row of lines a
     point, the same masks, tol under 90. arctan2 costs nineteen times all the
@@ -380,7 +468,9 @@ def vps(s, size, n=3, tol=1.5, iters=3000, min_inl=4, floor=0.7, seed=0, known=N
 
     Lines are sampled and scored by their length, not one vote each, and the
     search ends at a family holding less than `floor` picture diagonals of
-    line in all (`size` is the picture's (h, w)). Twelve lines at least, as it
+    line in all (`size` is the picture's (h, w)). No line counts for more than
+    0.08 of them: a stroke found at its full length outweighs ten pieces, and
+    with the few that happen to cross its run it was a family of its own. Twelve lines at least, as it
     was, never offered the ten 166-255 px pole edges of shadowtest.png, 1.2
     diagonals of line. On 40 synthetic pictures the floor of 0.7 took the
     families matching no vanishing point from 18 to 5 and lost one of 105
@@ -388,8 +478,9 @@ def vps(s, size, n=3, tol=1.5, iters=3000, min_inl=4, floor=0.7, seed=0, known=N
     point, already found some other way, starts the list with the lines on it.
     """
     rng = np.random.default_rng(seed)
-    L = _len(s)
-    floor *= float(np.hypot(*size))
+    dg = float(np.hypot(*size))
+    L = np.minimum(_len(s), 0.08 * dg)
+    floor *= dg
     free = np.ones(len(s), bool)
     out = []
     if known is not None and (resid_deg(s, known) < tol).sum() >= min_inl:

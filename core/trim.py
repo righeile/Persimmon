@@ -280,10 +280,10 @@ def find_quad(img, min_area=0.12):
         # which on testdata/2.jpg was simply false -- the sheet is fully
         # visible there; it was the bright region that ran to the frame,
         # because the desk is nearly as light as the paper.
-        got = ", ".join(names[i] for i in range(4) if i not in off)
-        return None, (f"the bright region found here runs off the edge of the "
-                      f"picture -- only its {got} side could be checked, and "
-                      "four corners cannot be placed on it. If there is a "
+        got = " and ".join(names[i] for i in range(4) if i not in off)
+        return None, ("the bright region found here runs off the edge of the "
+                      f"picture -- {f'only its {got}' if got else 'none of its sides'} could be "
+                      "checked, and four corners cannot be placed on it. If there is a "
                       "sheet, drag the corners onto it yourself; they may sit "
                       "outside the picture if it continues past the frame")
     if weak:

@@ -1,13 +1,15 @@
-"""The marks as a vector PDF.
+"""The marks as a vector PDF, or as a transparent layer for a painting app.
 
 A marks file says where every line is; it does not let anyone look at them.
 This draws the same overlay the page draws, as real vector geometry, so it can
-go into Illustrator or onto a sheet of paper beside the drawing.
+go into Illustrator or onto a sheet of paper beside the drawing. When the
+drawing's real size is known the page is that size, so a print can be laid on
+the drawing itself.
 
 Only the geometry is vector. The picture underneath is a photograph or a scan
 and goes in as pixels, on its own layer, so it can be deleted and the line
 work kept. Hidden layers are not drawn -- what is exported is what was on
-screen.
+screen, the corrections with it.
 """
 from __future__ import annotations
 
@@ -18,9 +20,11 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt                                  # noqa: E402
 import numpy as np                                               # noqa: E402
 from matplotlib.collections import LineCollection                # noqa: E402
+from matplotlib.font_manager import FontProperties               # noqa: E402
 from matplotlib.lines import Line2D                              # noqa: E402
 from matplotlib.patches import Polygon, PathPatch              # noqa: E402
 from matplotlib.path import Path                                 # noqa: E402
+from mpl_toolkits.axes_grid1.anchored_artists import AnchoredSizeBar   # noqa: E402
 
 from labkit import plots as P                                    # noqa: E402
 
@@ -28,7 +32,8 @@ from labkit import plots as P                                    # noqa: E402
 # text and not as outlines. Importing it is the whole reason it is imported.
 _ = P.MM
 
-LONG_SIDE_IN = 10.0          # the long edge of the page, in inches
+LONG_SIDE_IN = 10.0          # the long edge of a page with no real size, in inches
+MAX_IN = 200.0               # no PDF reader has to open a longer page than this
 # Widths are POINTS on the page, not pixels of the picture. Scaling them with
 # the picture put a 3.9 pt stroke -- 29 picture pixels -- over a watercolour.
 LW_PT = 0.9
@@ -36,12 +41,11 @@ POLY_KINDS = ("arc", "arch", "polygon", "axis", "posts")
 PAIR_KINDS = ("figures", "pairs", "landmark", "shadow")
 
 
-def _axes(w, h):
+def _axes(w, h, long_in):
     """One axes filling the page, in picture coordinates, y downward."""
     matplotlib.rcParams["font.family"] = P.FONTS["arial"]
     long_px = max(w, h)
-    fig = plt.figure(figsize=(LONG_SIDE_IN * w / long_px,
-                              LONG_SIDE_IN * h / long_px))
+    fig = plt.figure(figsize=(long_in * w / long_px, long_in * h / long_px))
     ax = fig.add_axes([0, 0, 1, 1])
     ax.set_xlim(0, w)
     ax.set_ylim(h, 0)
@@ -69,19 +73,56 @@ def _family(ax, L, lw=LW_PT):
         ax.plot(vp[0], vp[1], marker="+", ms=9, mew=lw * 1.6, color=c)
 
 
-def pdf(doc, image=None):
+def pdf(doc, image=None, px_per_mm=None, inches=False):
     """The overlay in `doc` as PDF bytes. `image` is the picture, or None.
 
-    `doc` is what the page sends: {w, h, layers, horizon}. Each layer carries
-    its own colour and, for a surface, the quad the page computed -- the
-    geometry is worked out in one place and drawn in two, rather than written
-    twice.
+    With `px_per_mm` the page is the drawing's own size, and it carries a bar
+    of a round length: a printer left on "fit to page" shrinks the drawing
+    without a word, and a ruler on the bar says so.
     """
     w, h = int(doc["w"]), int(doc["h"])
-    fig, ax = _axes(w, h)
+    fig, ax = _draw(doc, image, max(w, h) / px_per_mm / 25.4 if px_per_mm else LONG_SIDE_IN)
+    if px_per_mm:
+        unit, mm, lengths = ("in", 25.4, (4, 2, 1)) if inches else ("mm", 1.0, (100, 50, 20, 10))
+        n = next((n for n in lengths if n * mm * px_per_mm <= w / 3), None)
+        if n:
+            ax.add_artist(AnchoredSizeBar(
+                ax.transData, n * mm * px_per_mm, f"{n} {unit} when printed at 100 %",
+                "lower right", pad=0.5, borderpad=0.6, sep=2,
+                fontproperties=FontProperties(size=6))).patch.set(ec="none", alpha=0.75)
+    buf = io.BytesIO()
+    fig.savefig(buf, format="pdf")
+    plt.close(fig)
+    return buf.getvalue()
+
+
+def png(doc):
+    """The overlay alone, on nothing, with a pixel for every pixel of the
+    picture: a layer to lay over it in a painting app."""
+    w, h = int(doc["w"]), int(doc["h"])
+    fig, _ax = _draw(doc, None, LONG_SIDE_IN)
+    dpi = max(w, h) / LONG_SIDE_IN
+    fig.set_size_inches((w + 0.01) / dpi, (h + 0.01) / dpi)     # the canvas rounds down
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=dpi, transparent=True)
+    plt.close(fig)
+    return buf.getvalue()
+
+
+def _draw(doc, image, long_in):
+    """The figure both are made of: (figure, axes).
+
+    `doc` is what the page sends: {w, h, layers, horizon, moves}. Each layer
+    carries its own colour and, for a surface, the quad the page computed --
+    the geometry is worked out in one place and drawn in two, rather than
+    written twice.
+    """
+    w, h = int(doc["w"]), int(doc["h"])
+    fig, ax = _axes(w, h, long_in)
     if image is not None:
-        ax.imshow(image, extent=(0, w, h, 0), interpolation="antialiased",
-                  zorder=0)
+        # "none" is the picture's own pixels; anything else is resampled to the
+        # figure's 100 an inch, which put a 4000 px scan in at 1000
+        ax.imshow(image, extent=(0, w, h, 0), interpolation="none", zorder=0)
     lw = LW_PT
 
     hz = doc.get("horizon")
@@ -195,14 +236,26 @@ def pdf(doc, image=None):
             continue
         keys.append(Line2D([], [], color=c, lw=1.6, label=L.get("name", kind)))
 
+    # What has to move and where to, in a colour of its own, with how far.
+    said = {}
+    for m in doc.get("moves") or []:
+        q = np.asarray(m["path"], float).reshape(-1, 2)
+        c, ls = m["color"], (0, (5, 3)) if m.get("dash") else "-"
+        ax.plot(q[:, 0], q[:, 1], color=c, lw=lw * 1.3, ls=ls, zorder=4)
+        if m.get("by"):              # at the end nearer the middle and growing toward it: on the page
+            e = min(q[0], q[-1], key=lambda p: np.hypot(*(p - (w / 2, h / 2))))
+            right, low = e[0] > w / 2, e[1] > h / 2
+            ax.annotate(m["by"], e, (-3 if right else 3, 3 if low else -3), textcoords="offset points",
+                        ha="right" if right else "left", va="bottom" if low else "top",
+                        fontsize=5.5, color=c, zorder=5,
+                        bbox=dict(fc="white", ec="none", alpha=0.75, pad=0.6))
+        said.setdefault(m["label"], Line2D([], [], color=c, lw=1.6, ls=ls, label=m["label"]))
+    keys += said.values()
+
     if keys:
         # Inside the axes, because the page is the picture's own shape and a
         # strip below it would change that.
         ax.legend(handles=keys, loc="lower left", fontsize=6, frameon=True,
                   framealpha=0.75, facecolor="white", edgecolor="none",
                   borderpad=0.4, labelspacing=0.3)
-
-    buf = io.BytesIO()
-    fig.savefig(buf, format="pdf")
-    plt.close(fig)
-    return buf.getvalue()
+    return fig, ax

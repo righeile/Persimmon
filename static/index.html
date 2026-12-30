@@ -18,11 +18,12 @@
   </select>
   <span class="dim" id="meta">no picture open</span>
   <span class="divider"></span>
-  <button class="small" id="btnCheck" title="Run every check against the marks as they stand">Check</button>
-  <button class="small" id="btnConsensus" title="The nearest consistent perspective, and how far each line must move to reach it">Consensus</button>
+  <button class="small ghost" id="btnCompare" title="Lay a second picture over this one: a later photograph of the drawing, to see whether a correction landed, or what it was drawn from.">Compare&hellip;</button>
+  <button class="small" id="btnCheck" title="Check the marks as they stand: the nearest consistent perspective, how far each line is from it, and every check the other layers ask for">Check</button>
   <span class="divider"></span>
   <button class="small ghost" id="btnSave" title="Save the marks as a .json file">Save marks</button>
-  <button class="small ghost" id="btnPdf" title="Save the marks as a vector PDF, over the picture">Save PDF</button>
+  <button class="small ghost" id="btnPdf" title="Save what is on the picture as a vector PDF: the marks, the corrections and the picture under them, at the drawing's real size when that is given. What is switched off under the picture is left out.">Save PDF</button>
+  <button class="small ghost" id="btnOverlay" title="Save the same lines on a transparent PNG with the picture's own pixels, to lay over it in a painting app.">Save overlay</button>
   <button class="small ghost" id="btnLoad" title="Load marks saved earlier">Load marks</button>
   <button class="small ghost hidden" id="btnBeside" title="This picture has a marks file saved next to it">Load the marks beside it</button>
   <input type="file" id="fileLoad" accept=".json" class="hidden">
@@ -115,8 +116,9 @@
         <button class="small" id="btnAdd">Add</button>
       </div>
       <div class="row">
-        <button class="small ghost" id="btnDetect" title="Find straight edges in the picture and group them into vanishing-point families. Nothing is adopted until you click it.">Detect edges</button>
-        <label class="dim" title="Segments shorter than this are ignored. Short segments cannot locate a distant vanishing point, so raising this is the cure when the offered families look wrong.">min length <input type="number" id="minLen" class="num" value="40" min="10" max="400" step="5"></label>
+        <button class="small ghost" id="btnDetect" title="Find straight edges in the picture, follow each to the ends of its stroke, and group them into vanishing-point families. Nothing is adopted until you click it.">Detect edges</button>
+        <button class="small ghost hidden" id="btnClearAll" title="Take every mark off this picture. Undo brings them back.">Clear all</button>
+        <label class="dim" title="Segments shorter than this are ignored, in pixels of the picture as Detect looks at it: 1280 along its longer side at most. Short segments cannot locate a distant vanishing point, so raising this is the cure when the offered families look wrong.">min length <input type="number" id="minLen" class="num" value="40" min="10" max="400" step="5"></label>
       </div>
       <details id="detOpts">
         <summary title="How Detect edges groups what it finds. Change these when the families offered look wrong for this kind of picture, then click Detect edges again.">detection settings</summary>
@@ -130,8 +132,8 @@
           </select></label>
           <label class="dim" title="How far a line may miss its family's vanishing point and still count. Lower it for a ruled or rendered picture; raise it when many lines of a loosely drawn one fall into no family.">spread <input type="number" id="detTol" class="num" value="1.5" min="0.2" max="10" step="0.1">&deg;</label>
           <label class="dim" title="Families whose vanishing points lie within this angle of one direction are offered as one. 0 never merges; raise it when one family keeps coming back as two.">merge within <input type="number" id="detMerge" class="num" value="3" min="0" max="30" step="0.5">&deg;</label>
-          <label class="dim" title="How much line a family must hold to be offered, in picture diagonals. Lower it to see small families, such as a few shadows; raise it when chance groupings are offered.">least line <input type="number" id="detFloor" class="num" value="0.7" min="0" max="10" step="0.1">&times; diagonal</label>
-          <label class="dim" title="Pieces of one straight line are joined across gaps up to this, as a percentage of the picture's diagonal. 0 joins nothing; raise it for dashed or broken lines.">join gaps <input type="number" id="detJoin" class="num" value="1.5" min="0" max="10" step="0.5">%</label>        </div>
+          <label class="dim" title="How much line a family must hold to be offered, in picture diagonals. No line counts for more than 0.08, so it takes several. Lower it to see small families, such as a few shadows; raise it when chance groupings are offered.">least line <input type="number" id="detFloor" class="num" value="0.7" min="0" max="10" step="0.1">&times; diagonal</label>
+          <label class="dim" title="A line is followed to the ends of its stroke across breaks up to this, as a percentage of the picture's diagonal. 0 leaves lines in the pieces they were found in; raise it for dashed or broken lines.">join gaps <input type="number" id="detJoin" class="num" value="1.5" min="0" max="10" step="0.5">%</label>        </div>
       </details>
       <div id="candHost"></div>
       <div class="listing" id="layers"></div>
@@ -158,6 +160,11 @@
 
   <div class="stageWrap">
     <canvas id="view"></canvas>
+    <div class="empty" id="empty">
+      <div class="head">Drop a picture here</div>
+      <div>a drawing, a painting or a photograph of one</div>
+      <div class="row"><button id="btnOpenHere">Open&hellip;</button><button class="ghost hidden" id="btnLast"></button></div>
+    </div>
     <div class="viewbar">
       <div class="plan hidden" id="plan">
         <canvas id="planView"></canvas>
@@ -165,11 +172,12 @@
       </div>
       <span class="dim" id="cursor"></span>
       <span class="spacer"></span>
+      <label class="chk hidden" id="fadeBox" title="Fades from the first picture to the second. C goes straight from one to the other.">1st <input type="range" id="fade" min="0" max="1" step="0.05" value="1"> 2nd</label>
       <label class="chk"><input type="checkbox" id="showFits" checked> fits</label>
       <input type="color" id="colHorizon" value="#00e676" title="Colour of the horizon line (a layer's own colour is set on the layer).">
       <label class="chk"><input type="checkbox" id="showMoves"> corrections</label>
       <input type="color" id="colMoves" value="#ff2d55" title="Colour of the correction lines. The reference camera's stay violet.">
-
+      <label class="chk" title="A line from each vanishing point through the cursor: where a line begun there has to run. Not in 5-point, which draws its edges as arcs."><input type="checkbox" id="showGuides"> guides</label>
       <label class="chk" title="The drawing seen from above: the eye, the picture plane, and a ray to each vanishing point. Shown once there is a horizon."><input type="checkbox" id="showPlan" checked> top&nbsp;view</label>
       <label class="chk" title="Hide the picture to see the marks and any built vault alone."><input type="checkbox" id="showPicture" checked> picture</label>
       <label class="chk"><input type="checkbox" id="showCand" checked> detected</label>
@@ -180,8 +188,12 @@
 
   <div class="side wide">
     <div class="panel">
+      <div class="sec-title">Answer</div>
+      <div id="answer" aria-live="polite"></div>
+    </div>
+    <div class="panel">
       <div class="sec-title">Readouts</div>
-      <div class="hint" id="resultsHint">Nothing checked yet. Mark two line families and press Check.</div>
+      <div class="hint" id="resultsHint">The numbers behind the answer appear here once the marks are checked.</div>
       <div id="results"></div>
     </div>
   </div>
